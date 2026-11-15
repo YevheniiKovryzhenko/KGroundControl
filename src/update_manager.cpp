@@ -21,6 +21,8 @@
 #include "update_manager.h"
 #include "update_manifest.h"
 #include <QSaveFile>
+#include <QTemporaryDir>
+#include <QScopeGuard>
 #include <QCryptographicHash>
 #include <QTimer>
 #include <QLockFile>
@@ -65,13 +67,12 @@
 //------------------------------------------------------------------------------
 
 namespace {
-bool atomicCopy(const QString &source, const QString &target, QString *error,
-                const QByteArray &expectedHash = {}, qint64 expectedSize = -1)
+bool atomicCopyFrom(QFile &input, const QString &target, QString *error,
+                    const QByteArray &expectedHash = {}, qint64 expectedSize = -1)
 {
-    QFile input(source);
     QSaveFile output(target);
     output.setDirectWriteFallback(false);
-    if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) {
+    if (!input.isOpen() || !input.seek(0) || !output.open(QIODevice::WriteOnly)) {
         *error = "Cannot open source or stage replacement: " + target;
         return false;
     }
@@ -100,11 +101,23 @@ bool atomicCopy(const QString &source, const QString &target, QString *error,
     return true;
 }
 
-bool writeVersion(const QString &target, const QString &version)
+bool atomicCopy(const QString &source, const QString &target, QString *error,
+                const QByteArray &expectedHash = {}, qint64 expectedSize = -1)
 {
-    QSaveFile file(target + ".version");
-    return file.open(QIODevice::WriteOnly) && file.write(version.toUtf8()) == version.toUtf8().size() && file.commit();
+    QFile input(source);
+    if (!input.open(QIODevice::ReadOnly)) {
+        *error = "Cannot open replacement source: " + source;
+        return false;
+    }
+    return atomicCopyFrom(input, target, error, expectedHash, expectedSize);
 }
+
+void removeLegacyInstallFiles(const QString &target)
+{
+    QFile::remove(target + ".previous");
+    QFile::remove(target + ".version");
+}
+
 }
 
 QString UpdateManager::computePlatformKey() const
@@ -147,6 +160,9 @@ UpdateManager::UpdateManager(QObject *parent)
 
 UpdateManager::~UpdateManager()
 {
+    disconnect(this, nullptr, nullptr, nullptr);
+    for (auto *reply : m_network->findChildren<QNetworkReply *>()) reply->abort();
+    m_updateDirectory.reset();
 }
 
 void UpdateManager::checkForUpdates(const QString &updateUrl, bool silent)
@@ -209,11 +225,13 @@ void UpdateManager::downloadUpdate()
         emit updateError("No verified compatible update is available");
         return;
     }
-    const QString directory = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/updates";
-    if (!QDir().mkpath(directory)) {
-        emit updateError("Cannot create update cache");
+    m_updateDirectory = std::make_unique<QTemporaryDir>(QDir::tempPath() + "/KGroundControl-update-XXXXXX");
+    if (!m_updateDirectory->isValid()) {
+        m_updateDirectory.reset();
+        emit updateError("Cannot create temporary update directory");
         return;
     }
+    const QString directory = m_updateDirectory->path();
 #ifdef Q_OS_WIN
     const QString filename = "KGroundControl-update.exe";
 #else
@@ -231,7 +249,8 @@ void UpdateManager::downloadUpdate()
     // Never fall back to truncating a completed cached update.
     transfer->file.setDirectWriteFallback(false);
     if (!transfer->file.open(QIODevice::WriteOnly)) {
-        emit updateError("Cannot write update cache");
+        m_updateDirectory.reset();
+        emit updateError("Cannot write temporary update download");
         return;
     }
     m_downloadPending = true;
@@ -265,7 +284,11 @@ void UpdateManager::downloadUpdate()
         if (error.isEmpty() && !transfer->file.commit()) error = "Cannot save verified update";
         reply->deleteLater();
         if (!error.isEmpty()) {
-            transfer->file.cancelWriting();
+            if (transfer->file.isOpen()) {
+                transfer->file.cancelWriting();
+                transfer->file.commit(); // Close and discard the stage before removing its directory on Windows.
+            }
+            m_updateDirectory.reset();
             emit updateError(error);
             return;
         }
@@ -286,6 +309,12 @@ bool UpdateManager::isUpdateAvailable() const
 bool UpdateManager::applyUpdate(const QString &downloadedFilePath, bool restartApp)
 {
     if (m_installPending) return true;
+    const auto discardFailedDownload = qScopeGuard([this]() {
+        if (!m_installPending) {
+            m_updateDirectory.reset();
+            m_downloadFilePath.clear();
+        }
+    });
     QFile file(downloadedFilePath);
     if (downloadedFilePath != m_downloadFilePath || !file.open(QIODevice::ReadOnly) ||
         file.size() != m_expectedSize) {
@@ -326,7 +355,11 @@ bool UpdateManager::applyUpdate(const QString &downloadedFilePath, bool restartA
     // Mark before swap: a restart can synchronously enter closeEvent again.
     m_installPending = true;
     const bool applied = performBinarySwap(downloadedFilePath, restartApp);
-    if (!applied) m_installPending = false;
+    if (!applied) {
+        m_installPending = false;
+        m_updateDirectory.reset();
+        m_downloadFilePath.clear();
+    }
     return applied;
 }
 
@@ -350,6 +383,14 @@ bool UpdateManager::performLinuxSwap(const QString &newBinaryPath, bool restartA
     const QString current = QCoreApplication::applicationFilePath();
     const QString userBin = QDir::homePath() + "/.local/bin";
     const QString target = current.startsWith(userBin + "/") ? current : userBin + "/KGroundControl";
+    if (!performLinuxSwapAt(newBinaryPath, target, restartApp)) return false;
+    writeDesktopEntry(target);
+    ensureIconCurrent();
+    return true;
+}
+
+bool UpdateManager::performLinuxSwapAt(const QString &newBinaryPath, const QString &target, bool restartApp)
+{
     QDir().mkpath(QFileInfo(target).absolutePath());
     QLockFile lock(target + ".install.lock");
     if (!lock.tryLock(0)) {
@@ -366,27 +407,28 @@ bool UpdateManager::performLinuxSwap(const QString &newBinaryPath, bool restartA
         return false;
     }
     QString error;
-    const QString backup = target + ".previous";
-    if (QFile::exists(target) && !atomicCopy(target, backup, &error)) {
-        emit updateError(error);
+    // On Linux an open descriptor retains the old inode across atomic replacement,
+    // so rollback needs no backup executable on disk.
+    QFile previous(target);
+    const bool hadPrevious = QFile::exists(target);
+    if (hadPrevious && !previous.open(QIODevice::ReadOnly)) {
+        emit updateError("Cannot retain current installation for rollback");
         return false;
     }
     if (!atomicCopy(newBinaryPath, target, &error, m_expectedSha256, m_expectedSize)) {
         emit updateError(error);
         return false;
     }
-    writeVersion(target, m_latestVersion);
-    writeDesktopEntry(target);
-    ensureIconCurrent();
     if (restartApp && !QProcess::startDetached(target, QCoreApplication::arguments().mid(1), QDir::homePath())) {
-        if (QFile::exists(backup)) {
-            atomicCopy(backup, target, &error);
-            writeVersion(target, QStringLiteral(APP_VERSION));
-        }
-        emit updateError("Cannot restart updated application; retained rollback copy");
+        const bool restored = hadPrevious ? atomicCopyFrom(previous, target, &error) : QFile::remove(target);
+        emit updateError(restored ? "Cannot restart updated application; previous installation restored"
+                                 : "Cannot restart updated application or restore previous installation: " + error);
         return false;
     }
+    previous.close();
+    removeLegacyInstallFiles(target);
     QFile::remove(newBinaryPath);
+    m_updateDirectory.reset();
     if (restartApp) QCoreApplication::quit();
     return true;
 }
@@ -434,41 +476,56 @@ $ErrorActionPreference = 'Stop'
 $c = $null
 $replaced = $false
 $lock = $null
+$backup = $null
+$failure = $null
 $exitCode = 0
-$errorPath = Join-Path ([System.IO.Path]::GetDirectoryName($Config)) 'last-update-error.txt'
+$preserveBackup = $false
+$workDirectory = [System.IO.Path]::GetDirectoryName($Config)
 try {
     $c = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
-    $backup = $c.target + '.previous'
-    $lock = [System.IO.File]::Open($c.target + '.install.lock', 'OpenOrCreate', 'ReadWrite', 'None')
+    $backup = $c.next + '.previous'
+    $lock = [System.IO.FileStream]::new($c.target + '.install.lock',
+        [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::DeleteOnClose)
     $process = Get-Process -Id $c.pid -ErrorAction SilentlyContinue
-    if ($process -and -not $process.WaitForExit(120000)) { throw 'Application did not exit; update left staged' }
-    if ((Get-FileHash -LiteralPath $c.next -Algorithm SHA256).Hash.ToLower() -ne $c.sha256) { throw 'Staged update checksum mismatch' }
+    if ($process -and -not $process.WaitForExit(120000)) { throw 'Application did not exit; update cancelled' }
+    $stream = [System.IO.File]::OpenRead($c.next)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try { $digest = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $stream.Dispose(); $sha256.Dispose() }
+    if ($digest -ne $c.sha256) { throw 'Staged update checksum mismatch' }
     if (Test-Path -LiteralPath $c.target) {
-        if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
         [System.IO.File]::Replace($c.next, $c.target, $backup)
     } else { [System.IO.File]::Move($c.next, $c.target) }
     $replaced = $true
-    [System.IO.File]::WriteAllText($c.target + '.version', $c.version)
     if ($c.restart) { Start-Process -FilePath $c.target -WorkingDirectory ([System.IO.Path]::GetDirectoryName($c.target)) }
-    Remove-Item -LiteralPath $c.download -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $errorPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath ($c.target + '.previous'), ($c.target + '.version') -Force -ErrorAction SilentlyContinue
 } catch {
     $exitCode = 1
     $failure = $_.Exception.Message
     try {
-        if ($replaced -and (Test-Path -LiteralPath $backup)) {
-            [System.IO.File]::Copy($backup, $c.target, $true)
-            [System.IO.File]::WriteAllText($c.target + '.version', $c.oldVersion)
+        if ($replaced) {
+            if (Test-Path -LiteralPath $backup) { [System.IO.File]::Copy($backup, $c.target, $true) }
+            else { Remove-Item -LiteralPath $c.target -Force }
         }
     } catch {
-        $failure += " Rollback failed: " + $_.Exception.Message
+        $preserveBackup = $true
+        $failure += " Rollback failed: " + $_.Exception.Message + " Recovery executable: " + $backup
     }
-    [System.IO.File]::WriteAllText($errorPath, $failure)
 } finally {
     if ($lock) { $lock.Dispose() }
-    if ($c -and $c.next) { Remove-Item -LiteralPath $c.next -Force -ErrorAction SilentlyContinue }
-    Remove-Item -LiteralPath $Config -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    if ($c) {
+        Remove-Item -LiteralPath $c.next, $c.download -Force -ErrorAction SilentlyContinue
+    }
+    if ($backup -and -not $preserveBackup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath (Join-Path $workDirectory 'KGroundControl-update.exe'), $Config, $PSCommandPath -Force -ErrorAction SilentlyContinue
+    try { [System.IO.Directory]::Delete($workDirectory) } catch {}
+}
+if ($failure) {
+    try {
+        [System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($failure, 'KGroundControl update failed') | Out-Null
+    } catch { Write-Error $failure -ErrorAction Continue }
 }
 exit $exitCode
 )PS";
@@ -481,8 +538,7 @@ exit $exitCode
     }
     QJsonObject configuration{
         {"target", target}, {"next", next}, {"download", newBinaryPath},
-        {"sha256", QString::fromLatin1(m_expectedSha256)}, {"version", m_latestVersion},
-        {"oldVersion", QStringLiteral(APP_VERSION)},
+        {"sha256", QString::fromLatin1(m_expectedSha256)},
         {"pid", QCoreApplication::applicationPid()}, {"restart", restartApp}
     };
     QSaveFile config(configPath);
@@ -493,14 +549,20 @@ exit $exitCode
         emit updateError("Cannot write Windows update configuration");
         return false;
     }
-    const bool started = QProcess::startDetached(powershell, {
-        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, "-Config", configPath});
-    if (!started) {
+    QProcess helper;
+    helper.setProgram(powershell);
+    helper.setArguments({"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, "-Config", configPath});
+    helper.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *arguments) {
+        arguments->flags |= CREATE_NO_WINDOW;
+    });
+    if (!helper.startDetached()) {
         discardStaging();
         emit updateError("Cannot start Windows update helper; current executable is unchanged");
         return false;
     }
-    if (restartApp) QCoreApplication::quit();
+    if (m_updateDirectory) m_updateDirectory->setAutoRemove(false); // Helper owns cleanup after this process exits.
+    QCoreApplication::quit();
+
     return true;
 }
 #endif
@@ -564,13 +626,16 @@ bool UpdateManager::installIfNotInUserBin(bool respectUserSetting)
         }
         QLockFile lock(target + ".install.lock");
         if (!lock.tryLock(0)) return false;
-        QFile installedVersion(target + ".version");
-        if (installedVersion.open(QIODevice::ReadOnly)) {
-            QVersionNumber installed, incoming;
-            if (UpdateManifest::stableVersion(QString::fromUtf8(installedVersion.readAll()).trimmed(), &installed) &&
-                UpdateManifest::stableVersion(QStringLiteral(APP_VERSION), &incoming) &&
-                QVersionNumber::compare(installed, incoming) > 0) {
-                return false;
+        if (QFile::exists(target)) {
+            QProcess installed;
+            installed.start(target, {"--version"});
+            if (!installed.waitForFinished(3000)) {
+                installed.kill(); installed.waitForFinished();
+            } else if (installed.exitCode() == 0) {
+                QVersionNumber installedVersion, incoming;
+                if (UpdateManifest::stableVersion(QString::fromUtf8(installed.readAllStandardOutput()).trimmed(), &installedVersion) &&
+                    UpdateManifest::stableVersion(QStringLiteral(APP_VERSION), &incoming) &&
+                    QVersionNumber::compare(installedVersion, incoming) > 0) return false;
             }
         }
         QString error;
@@ -578,13 +643,13 @@ bool UpdateManager::installIfNotInUserBin(bool respectUserSetting)
             qWarning() << error;
             return false;
         }
-        writeVersion(target, QStringLiteral(APP_VERSION));
         // write desktop entry pointing at installed location.  use the
         // shared helper so it respects all known locations and logs output.
         writeDesktopEntry(target);
         // ensure theme icon is present
         UpdateManager::ensureIconCurrent();
         if (!QProcess::startDetached(target, QCoreApplication::arguments().mid(1), QDir::homePath())) return false;
+        removeLegacyInstallFiles(target);
         qDebug() << "[UpdateManager] Launched installed copy, exiting old process";
         QCoreApplication::exit(0);
         return true;

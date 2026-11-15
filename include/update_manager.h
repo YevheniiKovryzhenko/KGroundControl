@@ -24,6 +24,8 @@
 #include <QObject>
 #include <QString>
 #include <QTime>
+#include <memory>
+class QTemporaryDir;
 
 class QNetworkAccessManager;
 #include <QUrl>
@@ -40,7 +42,7 @@ class QWidget;
  * - Silent failure in offline mode
  * - Manual download only (no auto-download)
  * - User confirmation required for all actions
- * - Verified downloads to a bounded per-user cache
+ * - Verified downloads in automatically cleaned temporary directories
  */
 class UpdateManager : public QObject
 {
@@ -169,6 +171,7 @@ public slots:
 private:
     bool performBinarySwap(const QString &newBinaryPath, bool restartApp = true);
     bool performLinuxSwap(const QString &newBinaryPath, bool restartApp = true);
+    bool performLinuxSwapAt(const QString &newBinaryPath, const QString &target, bool restartApp);
     bool performWindowsSwap(const QString &newBinaryPath, bool restartApp = true);
 
     // install to per-user location (~/.local/bin) and register a desktop
@@ -227,6 +230,7 @@ private:
     bool m_updateAvailable;
     bool m_silentCheck;
     QString m_downloadFilePath;
+    std::unique_ptr<QTemporaryDir> m_updateDirectory;
 
     QString m_requestedPlatformKey;
 
