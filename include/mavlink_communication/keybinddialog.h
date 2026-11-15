@@ -37,6 +37,8 @@
 
 #include <QDialog>
 
+#include "hardware_io/button_input.h"
+
 namespace Ui {
 class KeyBindDialog;
 }
@@ -49,21 +51,20 @@ public:
     explicit KeyBindDialog(QWidget *parent = nullptr);
     ~KeyBindDialog();
 
-    static QString key_map(QKeyEvent* event);
-
 signals:
-    void pass_key_string(QString key);
+    void inputSelected(const ButtonInput &input);
 
 private slots:
     void reset(void);
-    void accept(void);
+    void accept(void) override;
+    void done(int result) override;
 
-    bool eventFilter(QObject *object, QEvent *event);
-    void keyPressEvent__(QKeyEvent* event);
+protected:
+    bool eventFilter(QObject *object, QEvent *event) override;
 
 private:
     Ui::KeyBindDialog *ui;
-    bool field_is_valid = false;
+    ButtonInput selected_;
 };
 
 #endif // KEYBINDDIALOG_H

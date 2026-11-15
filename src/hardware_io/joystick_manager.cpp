@@ -32,6 +32,7 @@
  *
  ****************************************************************************/
 
+#include "source_selection.h"
 #include "hardware_io/joystick_manager.h"
 #include "ui_joystick_manager.h"
 #include "default_ui_config.h"
@@ -618,14 +619,7 @@ void Joystick_manager::onRemoteControlReady()
     QList<POVIndicator*> povInds = findChildren<POVIndicator*>();
     for (POVIndicator *ind : povInds) attachManagerToPov(ind);
 
-    // Seed the backend with the current availability so relay threads
-    // can immediately evaluate connectable state and wire ports.
-    if (auto *gm = remote_control::global_manager()) {
-        gm->onPortsUpdated(QStringList(avail_ports.begin(), avail_ports.end()));
-        gm->onSysidsUpdated(avail_sysids);
-        for (uint8_t sid : avail_sysids)
-            gm->onCompidsUpdated(sid, avail_compids.value(sid));
-    }
+
 }
 
 void Joystick_manager::attachManagerToPov(POVIndicator *ind)
@@ -1368,6 +1362,7 @@ void Joystick_manager::on_comboBox_joysticopt_currentTextChanged(const QString &
     QJoystickDevice *dev = joysticks->getInputDevice(current_joystick_id);
     if (dev) {
         joysticks->loadCalibration(dev->hardwareId);
+        if (auto *manager = remote_control::global_manager()) manager->applyDeviceCalibration(dev->hardwareId);
         // NOTE: do not clear other devices here; uniqueness is
         // maintained at modification time, not on load.  Clearing on
         // load can accidentally wipe recent assignments made while a
@@ -1862,78 +1857,11 @@ void Joystick_manager::on_pushButton_import_clicked()
         // Persist clean validated configurations automatically
         joysticks->saveCalibration(dev->hardwareId);
         
-        QList<JoystickAxisBar*> axisBars = axes_container->findChildren<JoystickAxisBar*>();
-        for (JoystickAxisBar *bar : axisBars)
-        {
-            int axis = bar->axisId;
-            if (axis >= 0 && axis < dev->axisCalibration.count())
-            {
-                const CalibrationEntry &c = dev->axisCalibration.at(axis);
-                if (bar->joystick) bar->joystick->set_calibration_values(c.raw_min, c.raw_max, c.invert);
-                
-                QCheckBox *rev = axes_container->findChild<QCheckBox*>(QStringLiteral("axis_reverse_") + QString::number(axis));
-                if (rev)
-                {
-                    rev->blockSignals(true);
-                    rev->setChecked(c.invert);
-                    rev->blockSignals(false);
-                }
-                
-                QComboBox *cb = axes_container->findChild<QComboBox*>(QStringLiteral("axis_role_") + QString::number(axis));
-                if (cb)
-                {
-                    cb->blockSignals(true);
-                    cb->setCurrentIndex(c.mapped_role >= 0 ? c.mapped_role : 0);
-                    cb->blockSignals(false);
-                    if (bar->joystick && c.mapped_role >= 0) bar->joystick->set_role(c.mapped_role);
-                }
-            }
-        }
-        
-        QList<JoystickButton*> buttons = buttons_container->findChildren<JoystickButton*>();
-        for (JoystickButton *b : buttons)
-        {
-            int btn = b->buttonId;
-            if (btn >= 0 && btn < dev->buttonRole.count())
-            {
-                int role = dev->buttonRole.at(btn);
-                if (b->button) { 
-                    if (role >= 0) b->button->set_role(role); 
-                }
-                
-                QComboBox *cb = buttons_container->findChild<QComboBox*>(QStringLiteral("button_role_") + QString::number(btn));
-                if (cb)
-                {
-                    cb->blockSignals(true);
-                    cb->setCurrentIndex(role >= 0 ? role : 0);
-                    cb->blockSignals(false);
-                }
-            }
-        }
-
-        QList<QComboBox*> povBoxes = povs_container->findChildren<QComboBox*>();
-        for (QComboBox *cb : povBoxes)
-        {
-            QString name = cb->objectName();
-            if (name.startsWith("pov_role_"))
-            {
-                bool ok = false;
-                int idx = name.mid(QString("pov_role_").length()).toInt(&ok);
-                if (ok && idx >= 0 && idx < dev->povRole.count())
-                {
-                    int role = dev->povRole.at(idx);
-                    cb->blockSignals(true);
-                    cb->setCurrentIndex(role >= 0 ? role : 0);
-                    cb->blockSignals(false);
-                }
-            }
-        }
     }
-    
-    // Deactivate axis calibration mode toggle since we just updated properties
-    ui->pushButton_cal_axes->blockSignals(true);
-    ui->pushButton_cal_axes->setChecked(false);
-    ui->pushButton_cal_axes->blockSignals(false);
+    // Rebuild through the normal calibration-loading path so imported output
+    // ranges, button modes and role assignments update the controls and sender together.
+    on_comboBox_joysticopt_currentTextChanged(ui->comboBox_joysticopt->currentText());
+    ui->pushButton_cal_axes->setEnabled(true);
 
     QMessageBox::information(this, "Joystick Manager", "Calibration imported and applied successfully.");
 }
@@ -2164,20 +2092,21 @@ void Joystick_manager::update_outputs_list()
     auto *gm = remote_control::global_manager();
     if (!gm) return;
 
-    // 1. Build unified list
+    // Preserve the selected output by its persistent identity across insertions/removals.
+    const QString selectedUid = selected_output_index >= 0 && selected_output_index < m_outputList.size()
+        ? m_outputList[selected_output_index].uid : QString();
     m_outputList.clear();
     for (int i = 0; i < gm->relayCount(); ++i) {
-        m_outputList.append({false, i, gm->relayName(i)});
+        m_outputList.append({false, i, gm->relayName(i), gm->relaySettings(i).uid});
     }
     for (int i = 0; i < gm->commandCount(); ++i) {
         auto cmd = gm->commandSettings(i);
-        m_outputList.append({true, i, cmd.name.isEmpty() ? "Command" : cmd.name});
+        m_outputList.append({true, i, cmd.name.isEmpty() ? "Command" : cmd.name, cmd.uid});
     }
 
-    // Reset selection if out of bounds
-    if (selected_output_index < 0 || selected_output_index >= m_outputList.size()) {
-        selected_output_index = -1;
-    }
+    selected_output_index = -1;
+    for (int i = 0; i < m_outputList.size(); ++i)
+        if (!selectedUid.isEmpty() && m_outputList[i].uid == selectedUid) selected_output_index = i;
 
     QLayout *layout = ui->verticalLayout_relays;
     if (!layout) return;
@@ -2281,22 +2210,7 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     sysCb->installEventFilter(this);
     QStringList syslist;
     for (uint8_t s : avail_sysids) syslist.append(QString::number(s));
-    sysCb->addItems(syslist);
-
-    // FORCE SYNC: If backend value isn't in the list, update backend to match UI
-    int sysIdx = syslist.indexOf(QString::number(rs.sysid));
-    if (sysIdx >= 0) {
-        sysCb->setCurrentIndex(sysIdx);
-    } else if (!syslist.isEmpty()) {
-        sysCb->setCurrentIndex(0);
-        uint8_t newSys = static_cast<uint8_t>(syslist[0].toInt());
-        if (rs.sysid != newSys) {
-            rs.sysid = newSys;
-            gm->updateRelaySettings(relayIdx, rs);
-        }
-    } else {
-        sysCb->setCurrentIndex(-1); // Blank if no active sysids
-    }
+    source_selection::sync(sysCb, syslist, QString::number(rs.sysid), false);
 
     connect(sysCb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, relayIdx, sysCb]() {
         auto *gm = remote_control::global_manager();
@@ -2308,17 +2222,9 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
         gm->saveRelays();
         QComboBox *comp = sysCb->parentWidget()->findChild<QComboBox *>("compCB");
         if (comp) {
-            QString cur = comp->currentText();
-            comp->blockSignals(true);
-            comp->clear();
-            if (avail_compids.contains(val)) {
-                QStringList lst;
-                for (auto cid : avail_compids[val]) lst.append(enum_helpers::value2key(cid));
-                comp->addItems(lst);
-                int idx = lst.indexOf(cur);
-                if (idx >= 0) comp->setCurrentIndex(idx);
-            }
-            comp->blockSignals(false);
+            QStringList list;
+            for (auto cid : avail_compids.value(val)) list.append(mavlink_enums::component_label(cid));
+            source_selection::sync(comp, list, mavlink_enums::component_label(s.compid), false);
         }
     });
     form->addRow("System ID", sysCb);
@@ -2332,32 +2238,15 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     uint8_t activeSysid = sysCb->currentIndex() >= 0 ? static_cast<uint8_t>(sysCb->currentText().toInt()) : 0;
     QStringList compList;
     if (avail_compids.contains(activeSysid)) {
-        for (auto cid : avail_compids[activeSysid]) compList.append(enum_helpers::value2key(cid));
+        for (auto cid : avail_compids[activeSysid]) compList.append(mavlink_enums::component_label(cid));
     }
-    compBox->addItems(compList);
-
-    // FORCE SYNC: If backend value isn't in the list, update backend to match UI
-    int compIdx = compList.indexOf(enum_helpers::value2key(rs.compid));
-    if (compIdx >= 0) {
-        compBox->setCurrentIndex(compIdx);
-    } else if (!compList.isEmpty()) {
-        compBox->setCurrentIndex(0);
-        mavlink_enums::mavlink_component_id newComp;
-        if (enum_helpers::key2value(compList[0], newComp)) {
-            if (rs.compid != newComp) {
-                rs.compid = newComp;
-                gm->updateRelaySettings(relayIdx, rs);
-            }
-        }
-    } else {
-        compBox->setCurrentIndex(-1); // Blank if no active compids
-    }
+    source_selection::sync(compBox, compList, mavlink_enums::component_label(rs.compid), false);
 
     connect(compBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, relayIdx, compBox]() {
         auto *gm = remote_control::global_manager();
         if (!gm || relayIdx >= gm->relayCount()) return;
         mavlink_enums::mavlink_component_id val;
-        if (enum_helpers::key2value(compBox->currentText(), val)) {
+        if (mavlink_enums::get_compid(val, compBox->currentText())) {
             JoystickRelaySettings s = gm->relaySettings(relayIdx);
             s.compid = val;
             gm->updateRelaySettings(relayIdx, s);
@@ -2369,7 +2258,7 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     // --- Message Type ---
     QComboBox *msgOpt = new QComboBox(form->parentWidget());
     msgOpt->installEventFilter(this);
-    msgOpt->addItems(enum_helpers::get_all_keys_list<JoystickRelaySettings::msg_opt>());
+    msgOpt->addItems({"Manual control (AUX capable)", "RC channels (telemetry)", "RC channels override"});
     msgOpt->setCurrentIndex((int)rs.msg_option);
     form->addRow("Message Type", msgOpt);
     msgOpt->setObjectName("msgCB");
@@ -2402,6 +2291,7 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
         for (int fi = 0; fi < fields.size(); ++fi) {
             QTreeWidgetItem *twItem = new QTreeWidgetItem(fieldTree);
             twItem->setText(0, fields[fi]);
+            if(fieldSettings.msg_option==JoystickRelaySettings::mavlink_manual_control)twItem->setToolTip(0,fields[fi]=="z" ? "Throttle: 0 to 1000" : fields[fi].startsWith("button") ? "Button bit: 0 released, 1 pressed" : "Axis or AUX channel: -1000 to 1000. Map a role or type a constant value.");
             
             QComboBox *roleCb = new QComboBox(fieldTree);
             roleCb->installEventFilter(this);
@@ -2508,7 +2398,8 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     extCb->setObjectName("extCB");
     extCb->setChecked(rs.enable_extensions);
     bool isManual = (rs.msg_option == JoystickRelaySettings::mavlink_manual_control);
-    form->addRow("Enable extensions", extCb);
+    extCb->setToolTip("Add AUX1–AUX6 (-1000 to 1000), extra axes and button bits to MANUAL_CONTROL. PX4 accepts AUX1–AUX6 directly; support for other extensions depends on firmware.");
+    form->addRow("AUX / extended inputs", extCb);
     form->setRowVisible(extCb, isManual);
     
     connect(extCb, &QCheckBox::toggled, this, [this, relayIdx, msgOpt, populateFields](bool on) {
@@ -2539,22 +2430,7 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     // --- Port to write ---
     QComboBox *portCb = new QComboBox(form->parentWidget());
     portCb->installEventFilter(this);
-    portCb->addItems(avail_ports);
-    
-    // FORCE SYNC: If backend value isn't in the list, update backend to match UI
-    int portIdx = avail_ports.indexOf(rs.Port_Name);
-    if (portIdx >= 0) {
-        portCb->setCurrentIndex(portIdx);
-    } else if (!avail_ports.isEmpty()) {
-        portCb->setCurrentIndex(0);
-        if (rs.Port_Name != avail_ports[0]) {
-            rs.Port_Name = avail_ports[0];
-            rs.auto_disabled = false;
-            gm->updateRelaySettings(relayIdx, rs);
-        }
-    } else {
-        portCb->setCurrentIndex(-1);
-    }
+    source_selection::sync(portCb, avail_ports, rs.Port_Name, false);
 
     connect(portCb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, relayIdx, portCb]() {
         auto *gm = remote_control::global_manager();
@@ -2616,15 +2492,7 @@ void Joystick_manager::buildCommandDetailPanel(QFormLayout *form, int cmdIdx, re
     sysCb->installEventFilter(this);
     QStringList syslist;
     for (uint8_t s : avail_sysids) syslist.append(QString::number(s));
-    sysCb->addItems(syslist);
-    
-    int sysIdx = syslist.indexOf(QString::number(cmd.sysid));
-    if (sysIdx >= 0) sysCb->setCurrentIndex(sysIdx);
-    else if (!syslist.isEmpty()) {
-        sysCb->setCurrentIndex(0);
-        uint8_t newSys = static_cast<uint8_t>(syslist[0].toInt());
-        if (cmd.sysid != newSys) { cmd.sysid = newSys; gm->updateCommandSettings(cmdIdx, cmd); }
-    } else sysCb->setCurrentIndex(-1);
+    source_selection::sync(sysCb, syslist, QString::number(cmd.sysid), false);
 
     connect(sysCb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, cmdIdx, sysCb]() {
         auto *gm = remote_control::global_manager();
@@ -2637,16 +2505,9 @@ void Joystick_manager::buildCommandDetailPanel(QFormLayout *form, int cmdIdx, re
         
         QComboBox *comp = sysCb->parentWidget()->findChild<QComboBox *>("compCB");
         if (comp) {
-            QString cur = comp->currentText();
-            comp->blockSignals(true); comp->clear();
-            if (avail_compids.contains(val)) {
-                QStringList lst;
-                for (auto cid : avail_compids[val]) lst.append(enum_helpers::value2key(cid));
-                comp->addItems(lst);
-                int idx = lst.indexOf(cur);
-                if (idx >= 0) comp->setCurrentIndex(idx);
-            }
-            comp->blockSignals(false);
+            QStringList list;
+            for (auto cid : avail_compids.value(val)) list.append(mavlink_enums::component_label(cid));
+            source_selection::sync(comp, list, mavlink_enums::component_label(c.compid), false);
         }
     });
     form->addRow("System ID", sysCb);
@@ -2659,25 +2520,15 @@ void Joystick_manager::buildCommandDetailPanel(QFormLayout *form, int cmdIdx, re
     uint8_t activeSysid = sysCb->currentIndex() >= 0 ? static_cast<uint8_t>(sysCb->currentText().toInt()) : 0;
     QStringList compList;
     if (avail_compids.contains(activeSysid)) {
-        for (auto cid : avail_compids[activeSysid]) compList.append(enum_helpers::value2key(cid));
+        for (auto cid : avail_compids[activeSysid]) compList.append(mavlink_enums::component_label(cid));
     }
-    compBox->addItems(compList);
-
-    int compIdx = compList.indexOf(enum_helpers::value2key(cmd.compid));
-    if (compIdx >= 0) compBox->setCurrentIndex(compIdx);
-    else if (!compList.isEmpty()) {
-        compBox->setCurrentIndex(0);
-        mavlink_enums::mavlink_component_id newComp;
-        if (enum_helpers::key2value(compList[0], newComp)) {
-            if (cmd.compid != newComp) { cmd.compid = newComp; gm->updateCommandSettings(cmdIdx, cmd); }
-        }
-    } else compBox->setCurrentIndex(-1);
+    source_selection::sync(compBox, compList, mavlink_enums::component_label(cmd.compid), false);
 
     connect(compBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, cmdIdx, compBox]() {
         auto *gm = remote_control::global_manager();
         if (!gm || cmdIdx >= gm->commandCount()) return;
         mavlink_enums::mavlink_component_id val;
-        if (enum_helpers::key2value(compBox->currentText(), val)) {
+        if (mavlink_enums::get_compid(val, compBox->currentText())) {
             auto c = gm->commandSettings(cmdIdx);
             c.compid = val;
             gm->updateCommandSettings(cmdIdx, c);
@@ -2689,14 +2540,7 @@ void Joystick_manager::buildCommandDetailPanel(QFormLayout *form, int cmdIdx, re
     // --- Port to write ---
     QComboBox *portCb = new QComboBox(form->parentWidget());
     portCb->installEventFilter(this);
-    portCb->addItems(avail_ports);
-    
-    int portIdx = avail_ports.indexOf(cmd.Port_Name);
-    if (portIdx >= 0) portCb->setCurrentIndex(portIdx);
-    else if (!avail_ports.isEmpty()) {
-        portCb->setCurrentIndex(0);
-        if (cmd.Port_Name != avail_ports[0]) { cmd.Port_Name = avail_ports[0]; gm->updateCommandSettings(cmdIdx, cmd); }
-    } else portCb->setCurrentIndex(-1);
+    source_selection::sync(portCb, avail_ports, cmd.Port_Name, false);
 
     connect(portCb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, cmdIdx, portCb]() {
         auto *gm = remote_control::global_manager();
@@ -2749,23 +2593,40 @@ void Joystick_manager::buildCommandDetailPanel(QFormLayout *form, int cmdIdx, re
     armForm->addRow("Force Disarm:", forceDisarmCb);
     armGroup->setContentLayout(armForm);
 
-    // // --- Mode Switching Options (Nested Collapsible Group) ---
-    // CollapsibleGroup *modeGroup = new CollapsibleGroup(form->parentWidget());
-    // modeGroup->setTitle("Mode Switching Options");
-    // modeGroup->setCollapsed(true); // Collapsed by default
-
-    // QVBoxLayout *modeLayout = new QVBoxLayout();
-    // modeLayout->setContentsMargins(10, 5, 10, 5);
-    
-    // QLabel *modeInfo = new QLabel("Flight modes are automatically triggered\nwhen assigned roles (e.g., MANUAL, AUTO_MISSION)\nare activated on any joystick.");
-    // modeInfo->setWordWrap(true);
-    // modeInfo->setStyleSheet("color: gray; font-style: italic;");
-    // modeLayout->addWidget(modeInfo);
-    // modeGroup->setContentLayout(modeLayout);
-
-    // Add the nested groups to the main form layout (spanning all columns)
     form->addRow(armGroup);
-    // form->addRow(modeGroup);
+    auto *modeGroup = new CollapsibleGroup(form->parentWidget());
+    modeGroup->setTitle("Flight Mode Mapping");
+    auto *modeForm = new QFormLayout;
+    auto *catalog = gm->commandModes(cmdIdx);
+    auto *status = new QLabel(modeGroup);status->setWordWrap(true);modeForm->addRow(status);
+    auto *refreshModes = new QPushButton("Refresh available modes",modeGroup);modeForm->addRow(refreshModes);
+    connect(refreshModes,&QPushButton::clicked,modeGroup,[gm,cmdIdx](){if(auto *m=gm->commandModes(cmdIdx))m->discover();});
+    for(int role:remote_control::manager::flightModeRoles()) {
+        auto *combo=new QComboBox(modeGroup);combo->setObjectName(QString("joystickModeRole%1").arg(role));
+        auto populate=[gm,cmdIdx,role,combo]() {
+            if(cmdIdx>=gm->commandCount())return;
+            const auto settings=gm->commandSettings(cmdIdx);
+            const QString selected=settings.setMode.modeKeys.value(role);
+            const QSignalBlocker blocker(combo);combo->clear();
+            combo->addItem("Automatic ("+remote_control::manager::modeRoleName(role)+")",QString());
+            if(auto *m=gm->commandModes(cmdIdx))for(const auto &mode:m->modes())
+                if(!(mode.properties & MAV_MODE_PROPERTY_NOT_USER_SELECTABLE))combo->addItem(FlightModeDiscovery::name(mode),FlightModeDiscovery::key(mode));
+            int index=combo->findData(selected);
+            if(index<0){combo->addItem("Unavailable: "+selected.section('/',2),selected);index=combo->count()-1;}
+            combo->setCurrentIndex(index);
+        };
+        populate();
+        connect(gm,&remote_control::manager::commandModesChanged,combo,[populate,uid=cmd.uid](const QString &id){if(id==uid)populate();},Qt::QueuedConnection);
+        connect(combo,QOverload<int>::of(&QComboBox::currentIndexChanged),combo,[gm,cmdIdx,role,combo](int){
+            if(cmdIdx>=gm->commandCount())return;auto settings=gm->commandSettings(cmdIdx);
+            settings.setMode.modeKeys[role]=combo->currentData().toString();gm->updateCommandSettings(cmdIdx,settings);
+        });
+        modeForm->addRow(remote_control::manager::modeRoleName(role)+" trigger",combo);
+    }
+    auto updateStatus=[gm,cmdIdx,status]() {if(auto *m=gm->commandModes(cmdIdx))status->setText(m->status().isEmpty()?"Modes reported by the selected vehicle. Automatic mappings match the trigger name; unavailable modes send no command.":m->status());};
+    connect(gm,&remote_control::manager::commandModesChanged,status,[updateStatus,uid=cmd.uid](const QString &id){if(id==uid)updateStatus();},Qt::QueuedConnection);
+    Q_UNUSED(catalog);updateStatus();modeGroup->setContentLayout(modeForm);modeGroup->setCollapsed(true);form->addRow(modeGroup);
+
 }
 
 void Joystick_manager::on_button_add_clicked()
@@ -2909,186 +2770,50 @@ void Joystick_manager::refresh_output_connectivity(int outputIdx)
 // slots for updating available lists (mirror mocap_manager)
 void Joystick_manager::update_relay_port_list(const QVector<QString>& new_ports)
 {
-    QStringList freshList(new_ports.begin(), new_ports.end());
-    avail_ports = freshList;
+    avail_ports = QStringList(new_ports.begin(), new_ports.end());
     auto *gm = remote_control::global_manager();
-    
-    // Auto-assign the single available port to any entry that has none yet
-    if (avail_ports.size() == 1 && gm) {
-        for (int i = 0; i < m_outputList.size(); ++i) {
-            auto entry = m_outputList[i];
-            if (entry.isCommand) {
-                auto c = gm->commandSettings(entry.index);
-                if (c.Port_Name.isEmpty()) {
-                    c.Port_Name = avail_ports.first();
-                    gm->updateCommandSettings(entry.index, c);
-                }
-            } else {
-                JoystickRelaySettings s = gm->relaySettings(entry.index);
-                if (s.Port_Name.isEmpty()) {
-                    s.Port_Name = avail_ports.first();
-                    s.auto_disabled = false;
-                    gm->updateRelaySettings(entry.index, s);
-                }
-            }
-        }
+    if (!gm || !ui) return;
+    for (int i = 0; i < m_outputList.size(); ++i) {
+        auto *li = ui->verticalLayout_relays->itemAt(3 * i + 2);
+        if (!li || !li->widget()) continue;
+        auto *box = li->widget()->findChild<QComboBox *>("portCB");
+        if (!box) continue;
+        const auto entry = m_outputList[i];
+        const QString selected = entry.isCommand ? gm->commandSettings(entry.index).Port_Name
+                                                  : gm->relaySettings(entry.index).Port_Name;
+        source_selection::sync(box, avail_ports, selected, false);
     }
-    
-    // Refresh portCB items in every detail panel
-    if (ui) {
-        QLayout *lay = ui->verticalLayout_relays;
-        for (int i = 0; i < m_outputList.size(); ++i) {
-            QLayoutItem *li = lay ? lay->itemAt(3 * i + 2) : nullptr;
-            if (!li || !li->widget()) continue;
-            QComboBox *cb = li->widget()->findChild<QComboBox*>("portCB");
-            if (!cb) continue;
-            
-            auto entry = m_outputList[i];
-            QString savedPort = entry.isCommand ? gm->commandSettings(entry.index).Port_Name 
-                                                : gm->relaySettings(entry.index).Port_Name;
-            cb->blockSignals(true);
-            cb->clear();
-            cb->addItems(avail_ports);
-            int idx = cb->findText(savedPort);
-            if (idx >= 0) cb->setCurrentIndex(idx);
-            cb->blockSignals(false);
-        }
-    }
-    
-    // Forward to backend
-    if (gm) gm->onPortsUpdated(freshList);
 }
 
 void Joystick_manager::update_relay_sysid_list(const QVector<uint8_t>& new_sysids)
 {
     avail_sysids = new_sysids;
-    QStringList list;
-    for (uint8_t s : avail_sysids)
-        list.append(QString::number(s));
+    for (auto it = avail_compids.begin(); it != avail_compids.end(); ) {
+        if (!new_sysids.contains(it.key())) it = avail_compids.erase(it);
+        else ++it;
+    }
+    QStringList systems;
+    for (auto id : avail_sysids) systems.append(QString::number(id));
     auto *gm = remote_control::global_manager();
-    QLayout *lay = ui->verticalLayout_relays;
-    
+    if (!gm || !ui) return;
     for (int i = 0; i < m_outputList.size(); ++i) {
-        QLayoutItem *li = lay->itemAt(3 * i + 2);
+        auto *li = ui->verticalLayout_relays->itemAt(3 * i + 2);
         if (!li || !li->widget()) continue;
-        
-        QComboBox *sysCb = li->widget()->findChild<QComboBox*>("sysCB");
-        QComboBox *compCb = li->widget()->findChild<QComboBox*>("compCB");
-        if (!sysCb) continue;
-        
-        QString cur = sysCb->currentText();
-        sysCb->blockSignals(true);
-        sysCb->clear();
-        if (!list.isEmpty()) sysCb->addItems(list);
-        int idx = list.indexOf(cur);
-        if (idx >= 0) {
-            sysCb->setCurrentIndex(idx);
-        } else {
-            if (!list.isEmpty()) sysCb->setCurrentIndex(0);
-            if (compCb) {
-                uint8_t newSysid = list.isEmpty() ? 0 : static_cast<uint8_t>(list[0].toInt());
-                compCb->blockSignals(true);
-                compCb->clear();
-                if (!list.isEmpty() && avail_compids.contains(newSysid)) {
-                    QStringList clst;
-                    for (auto cid : avail_compids[newSysid]) clst.append(enum_helpers::value2key(cid));
-                    compCb->addItems(clst);
-                }
-                compCb->blockSignals(false);
-                
-                // sync compid in backend
-                if (compCb->count() > 0 && gm) {
-                    mavlink_enums::mavlink_component_id cval;
-                    if (enum_helpers::key2value(compCb->currentText(), cval)) {
-                        auto entry = m_outputList[i];
-                        if (entry.isCommand) {
-                            auto c = gm->commandSettings(entry.index);
-                            c.compid = cval;
-                            gm->updateCommandSettings(entry.index, c);
-                        } else {
-                            JoystickRelaySettings s = gm->relaySettings(entry.index);
-                            s.compid = cval;
-                            gm->updateRelaySettings(entry.index, s);
-                        }
-                    }
-                }
-            }
-        }
-        sysCb->blockSignals(false);
-        
-        // Sync sysid in backend to what the widget shows
-        if (!sysCb->currentText().isEmpty() && gm) {
-            uint8_t newSys = static_cast<uint8_t>(sysCb->currentText().toInt());
-            auto entry = m_outputList[i];
-            if (entry.isCommand) {
-                auto c = gm->commandSettings(entry.index);
-                if (c.sysid != newSys) {
-                    c.sysid = newSys;
-                    gm->updateCommandSettings(entry.index, c);
-                }
-            } else {
-                JoystickRelaySettings s = gm->relaySettings(entry.index);
-                if (s.sysid != newSys) {
-                    s.sysid = newSys;
-                    gm->updateRelaySettings(entry.index, s);
-                }
-            }
+        const auto entry = m_outputList[i];
+        const auto system = entry.isCommand ? gm->commandSettings(entry.index).sysid : gm->relaySettings(entry.index).sysid;
+        const auto component = entry.isCommand ? gm->commandSettings(entry.index).compid : gm->relaySettings(entry.index).compid;
+        if (auto *box = li->widget()->findChild<QComboBox *>("sysCB"))
+            source_selection::sync(box, systems, QString::number(system), false);
+        if (auto *box = li->widget()->findChild<QComboBox *>("compCB")) {
+            QStringList components;
+            for (auto id : avail_compids.value(system)) components.append(mavlink_enums::component_label(id));
+            source_selection::sync(box, components, mavlink_enums::component_label(component), false);
         }
     }
-    
-    // Forward to backend
-    if (gm) gm->onSysidsUpdated(avail_sysids);
 }
 
 void Joystick_manager::update_relay_compids(uint8_t sysid, const QVector<mavlink_enums::mavlink_component_id>& compids)
 {
     avail_compids[sysid] = compids;
-    auto *gm = remote_control::global_manager();
-    QLayout *lay = ui->verticalLayout_relays;
-    
-    for (int i = 0; i < m_outputList.size(); ++i) {
-        auto entry = m_outputList[i];
-        uint8_t entrySysid = entry.isCommand ? gm->commandSettings(entry.index).sysid 
-                                             : gm->relaySettings(entry.index).sysid;
-        if (entrySysid != sysid) continue;
-        
-        QLayoutItem *li = lay->itemAt(3 * i + 2);
-        if (!li || !li->widget()) continue;
-        
-        QComboBox *compCb = li->widget()->findChild<QComboBox*>("compCB");
-        if (!compCb) continue;
-        
-        QString cur = compCb->currentText();
-        compCb->blockSignals(true);
-        compCb->clear();
-        QStringList lst;
-        for (auto cid : compids) lst.append(enum_helpers::value2key(cid));
-        compCb->addItems(lst);
-        int idx = lst.indexOf(cur);
-        if (idx >= 0) compCb->setCurrentIndex(idx);
-        compCb->blockSignals(false);
-        
-        // Sync compid in backend
-        if (compCb->count() > 0) {
-            mavlink_enums::mavlink_component_id cval;
-            if (enum_helpers::key2value(compCb->currentText(), cval)) {
-                if (entry.isCommand) {
-                    auto c = gm->commandSettings(entry.index);
-                    if (c.compid != cval) {
-                        c.compid = cval;
-                        gm->updateCommandSettings(entry.index, c);
-                    }
-                } else {
-                    JoystickRelaySettings s = gm->relaySettings(entry.index);
-                    if (s.compid != cval) {
-                        s.compid = cval;
-                        gm->updateRelaySettings(entry.index, s);
-                    }
-                }
-            }
-        }
-    }
-    
-    // Forward to backend
-    if (gm) gm->onCompidsUpdated(sysid, avail_compids.value(sysid));
+    update_relay_sysid_list(avail_sysids);
 }

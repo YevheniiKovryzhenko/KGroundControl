@@ -240,6 +240,7 @@ public slots:
 
     void update_relay_mocap_frame_ids(QVector<int> frame_ids);
     void update_relay_port_list(QVector<QString> new_port_names);
+    void rename_port(const QString &oldName, const QString &newName);
     void update_relay_sysid_list(QVector<uint8_t> new_sysids);
     void update_relay_compids(uint8_t sysid, QVector<mavlink_enums::mavlink_component_id> compids);
 
@@ -290,6 +291,7 @@ private slots:
     void on_btn_relay_go_back_clicked();
 
     void refresh_relay(void);
+    void update_relay_controls();
 
     void repopulate_relay_table(void);
 

@@ -1,3 +1,5 @@
+#include <QSaveFile>
+#include <cmath>
 /****************************************************************************
  *
  *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
@@ -50,6 +52,7 @@
 SDL_Joysticks::SDL_Joysticks(QObject *parent)
     : QObject(parent)
 {
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     // Initialize SDL joystick subsystem; keep audio/haptic subsystems available.
     if (SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC | SDL_INIT_AUDIO) != 0)
     {
@@ -122,16 +125,16 @@ void SDL_Joysticks::update()
             break;
         case SDL_JOYAXISMOTION:
             // Forward axis movement
-            emit axisEvent(getAxisEvent(&sdl_event));
+            if (m_joysticks.contains(sdl_event.jaxis.which)) emit axisEvent(getAxisEvent(&sdl_event));
             break;
         case SDL_JOYBUTTONUP:
         case SDL_JOYBUTTONDOWN:
             // Forward button events
-            emit buttonEvent(getButtonEvent(&sdl_event));
+            if (m_joysticks.contains(sdl_event.jbutton.which)) emit buttonEvent(getButtonEvent(&sdl_event));
             break;
         case SDL_JOYHATMOTION:
             // Forward POV (hat) changes
-            emit POVEvent(getPOVEvent(&sdl_event));
+            if (m_joysticks.contains(sdl_event.jhat.which)) emit POVEvent(getPOVEvent(&sdl_event));
             break;
         default:
             break;
@@ -477,6 +480,9 @@ bool QJoysticks::exportCalibration(const QString &hardwareId, const QString &pat
         o["deadzone"] = c.deadzone;
         o["scale"] = c.scale;
         o["invert"] = c.invert;
+        o["output_min"] = c.output_min;
+        o["output_max"] = c.output_max;
+        o["output_deadzone"] = c.output_deadzone;
         o["updated"] = static_cast<qint64>(c.updated.toMSecsSinceEpoch());
         o["version"] = c.version;
 
@@ -510,12 +516,14 @@ bool QJoysticks::exportCalibration(const QString &hardwareId, const QString &pat
     }
     root["buttons"] = btnArr;
 
+    QJsonArray povs;
+    for(int role:dev->povRole) {const char *key=metaEnum.valueToKey(role);QJsonObject hat;hat["role"]=key?QString::fromLatin1(key):QString("UNUSED");povs.append(hat);}
+    root["povs"]=povs;
     QJsonDocument doc(root);
-    QFile f(path);
+    QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) return false;
-    f.write(doc.toJson(QJsonDocument::Indented));
-    f.close();
-    return true;
+    const QByteArray data=doc.toJson(QJsonDocument::Indented);
+    return f.write(data)==data.size() && f.commit();
 }
 
 bool QJoysticks::importCalibrationToHardware(const QString &path, const QString &hardwareId)
@@ -523,6 +531,7 @@ bool QJoysticks::importCalibrationToHardware(const QString &path, const QString 
     if (path.isEmpty() || hardwareId.isEmpty()) return false;
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return false;
+    if(f.size()>4*1024*1024)return false;
     QByteArray data = f.readAll();
     f.close();
     QJsonParseError err;
@@ -531,9 +540,24 @@ bool QJoysticks::importCalibrationToHardware(const QString &path, const QString 
     if (!doc.isObject()) return false;
     QJsonObject root = doc.object();
 
+    if(!root.contains("axes") || !root.value("axes").isArray() || !root.value("buttons").isArray())return false;
+    if(root.value("axes").toArray().size()>128 || root.value("buttons").toArray().size()>512 || root.value("povs").toArray().size()>64)return false;
+    for(const auto value:root.value("axes").toArray()) {
+        if(!value.isObject())return false;const auto axis=value.toObject();
+        for(const auto &key:{"raw_min","raw_center","raw_max","deadzone","scale"})if(!axis.value(key).isDouble() || !std::isfinite(axis.value(key).toDouble()))return false;
+        const double lo=axis.value("raw_min").toDouble(),center=axis.value("raw_center").toDouble(),hi=axis.value("raw_max").toDouble();
+        if(!(lo<hi) || center<lo || center>hi || axis.value("deadzone").toDouble()<0)return false;
+        for(const auto &key:{"output_min","output_max","output_deadzone"})if(axis.contains(key) && (!axis.value(key).isDouble() || !std::isfinite(axis.value(key).toDouble())))return false;
+    }
+    for(const auto value:root.value("buttons").toArray()) {
+        if(!value.isObject())return false;const auto button=value.toObject();
+        for(const auto &key:{"output_min","output_max","cyclic_step","cyclic_initial"})if(button.contains(key) && (!button.value(key).isDouble() || !std::isfinite(button.value(key).toDouble())))return false;
+        if(button.value("mode").toInt()<0 || button.value("mode").toInt()>2)return false;
+    }
     QString group = "Joysticks/" + hardwareKey(hardwareId);
     QSettings s;
     s.beginGroup(group);
+    s.remove("axes");s.remove("buttons");s.remove("povs");
     s.setValue("hardwareId", hardwareId);
     s.setValue("name", root.value("name").toString());
 
@@ -543,6 +567,7 @@ bool QJoysticks::importCalibrationToHardware(const QString &path, const QString 
     // Helper lambda to strictly enforce string-only validation
     auto parseJsonRole = [&metaEnum](const QJsonValue &val) -> QString {
         QString roleStr = val.toString();
+        if(val.isDouble()) {const char *key=metaEnum.valueToKey(val.toInt(-1));if(key)roleStr=QString::fromLatin1(key);}
         if (roleStr.isEmpty()) return QStringLiteral("UNUSED");
 
         // Verify the string key maps to a registered runtime enum variant
@@ -565,6 +590,9 @@ bool QJoysticks::importCalibrationToHardware(const QString &path, const QString 
         s.setValue("deadzone", o.value("deadzone").toDouble());
         s.setValue("scale", o.value("scale").toDouble());
         s.setValue("invert", o.value("invert").toBool());
+        s.setValue("output_min",o.value("output_min").toDouble(1000.0));
+        s.setValue("output_max",o.value("output_max").toDouble(2000.0));
+        s.setValue("output_deadzone",o.value("output_deadzone").toDouble(0.0));
         s.setValue("updated", o.value("updated").toVariant());
         s.setValue("version", o.value("version").toInt());
 
@@ -604,7 +632,7 @@ bool QJoysticks::importCalibrationToHardware(const QString &path, const QString 
     s.endGroup();
 
     s.endGroup();
-    return true;
+    s.sync();return s.status()==QSettings::NoError;
 }
 
 
@@ -624,7 +652,7 @@ void QJoysticks::clearAllCalibrations()
 
 QJoystickPOVEvent SDL_Joysticks::getPOVEvent(const SDL_Event *sdl_event)
 {
-    QJoystickPOVEvent event;
+    QJoystickPOVEvent event{};
 
     if (!m_joysticks.contains(sdl_event->jhat.which))
         return event;
@@ -669,7 +697,7 @@ QJoystickPOVEvent SDL_Joysticks::getPOVEvent(const SDL_Event *sdl_event)
 
 QJoystickAxisEvent SDL_Joysticks::getAxisEvent(const SDL_Event *sdl_event)
 {
-    QJoystickAxisEvent event;
+    QJoystickAxisEvent event{};
 
     if (sdl_event->type != SDL_JOYAXISMOTION)
         return event;
@@ -686,7 +714,7 @@ QJoystickAxisEvent SDL_Joysticks::getAxisEvent(const SDL_Event *sdl_event)
 
 QJoystickButtonEvent SDL_Joysticks::getButtonEvent(const SDL_Event *sdl_event)
 {
-    QJoystickButtonEvent event;
+    QJoystickButtonEvent event{};
 
     if ((sdl_event->type != SDL_JOYBUTTONDOWN) && (sdl_event->type != SDL_JOYBUTTONUP))
         return event;

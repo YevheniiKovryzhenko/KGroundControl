@@ -1,3 +1,5 @@
+#include <QSplitter>
+#include <QScrollArea>
 /****************************************************************************
  *
  *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
@@ -32,12 +34,25 @@
  *
  ****************************************************************************/
 
+#include "source_selection.h"
+#include "active_command_button.h"
+#include "mavlink_communication/mavlink_inspector.h"
+#include "hardware_io/joystick_manager.h"
+#include "ui_mavlink_inspector.h"
+#include "ui_mavlink_inspector_msg.h"
+#include "mavlink_communication/keybinddialog.h"
+#include "default_ui_config.h"
+// Plotting registry for globally tagged signals
+#include "plot/plot_signal_registry.h"
+#include "plot/plot_signal_ui_helpers.h"
+
 #include <QPushButton>
 #include <QDebug>
 #include <QDateTime>
 #include <QErrorMessage>
-#include <QShortcut>
+#include <QCloseEvent>
 #include <cmath>
+#include <algorithm>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QHeaderView>
@@ -47,15 +62,6 @@
 #include <functional>
 #include <QCheckBox>
 #include <QScrollBar>
-
-#include "mavlink_communication/mavlink_inspector.h"
-#include "ui_mavlink_inspector.h"
-#include "ui_mavlink_inspector_msg.h"
-#include "mavlink_communication/keybinddialog.h"
-#include "default_ui_config.h"
-// Plotting registry for globally tagged signals
-#include "plot/plot_signal_registry.h"
-#include "plot/plot_signal_ui_helpers.h"
 
 template <typename mav_type_in>
 mavlink_processor<mav_type_in>::mavlink_processor()
@@ -283,6 +289,7 @@ void mavlink_data_aggregator::clear(void)
     while (msgs.count()) delete msgs.takeLast();
     while (timestamps.count()) delete timestamps.takeLast();
     names.clear();
+    debug_arrays.clear();
     mutex->unlock();
 }
 
@@ -293,6 +300,15 @@ bool mavlink_data_aggregator::update(void *new_msg_in, qint64 msg_time_stamp)
     mavlink_message_t* msg_cast_ = static_cast<mavlink_message_t*>(new_msg_in);
 
     if (!print_name(name, msg_cast_)) return false; //invaid message
+
+    if (msg_cast_->msgid == MAVLINK_MSG_ID_DEBUG_FLOAT_ARRAY) {
+        QMutexLocker lock(mutex);
+        auto& instance = debug_arrays[mavlink_msg_debug_float_array_get_array_id(msg_cast_)];
+        instance.message = *msg_cast_;
+        instance.timestamps.append(msg_time_stamp);
+        if (instance.timestamps.size() > static_cast<int>(time_buffer_size)) instance.timestamps.removeFirst();
+    }
+
 
 
     if (msgs.count() < 1)
@@ -340,6 +356,45 @@ bool mavlink_data_aggregator::update(void *new_msg_in, qint64 msg_time_stamp)
         }
     }
     return false;
+}
+
+DebugArraySnapshots mavlink_data_aggregator::get_debug_arrays()
+{
+    QMutexLocker lock(mutex);
+    return debug_arrays;
+}
+
+DebugArraySnapshots mavlink_manager::get_debug_arrays(uint8_t sysid, mavlink_enums::mavlink_component_id compid)
+{
+    unsigned int i;
+    if (!get_ind(i, sysid, compid)) return {};
+    QMutexLocker lock(mutex);
+    return msgs[i]->get_debug_arrays();
+}
+
+// Include the array ID in every plot key; names are display labels only.
+static QString mavlinkPlotPrefix(const mavlink_message_t& msg)
+{
+    QString prefix = QString("mavlink/%1/%2/%3/").arg(msg.sysid).arg(msg.compid).arg(msg.msgid);
+    if (msg.msgid == MAVLINK_MSG_ID_DEBUG_FLOAT_ARRAY)
+        prefix += QString("array/%1/").arg(mavlink_msg_debug_float_array_get_array_id(&msg));
+    return prefix;
+}
+
+static PlotSignalDef mavlinkPlotDefinition(const mavlink_message_t& msg, const QString& fieldPath)
+{
+    const auto* info = mavlink_get_message_info(&msg);
+    QString name = info ? QString::fromLatin1(info->name) : QString::number(msg.msgid);
+    if (msg.msgid == MAVLINK_MSG_ID_DEBUG_FLOAT_ARRAY) {
+        mavlink_debug_float_array_t array{};
+        mavlink_msg_debug_float_array_decode(&msg, &array);
+        int length = 0;
+        while (length < int(sizeof(array.name)) && array.name[length]) ++length;
+        const QString arrayName = QString::fromLatin1(array.name, length);
+        name += QString("[%1%2]").arg(array.array_id).arg(arrayName.isEmpty() ? QString() : ": " + arrayName);
+    }
+    return {mavlinkPlotPrefix(msg) + fieldPath,
+            QString("MAVLink | %1/%2 %3.%4").arg(msg.sysid).arg(msg.compid).arg(name, fieldPath)};
 }
 
 bool mavlink_data_aggregator::get_msg(QString msg_name, void *msg_out, CQueue<qint64> &timestamps_out)
@@ -421,10 +476,14 @@ mavlink_manager::mavlink_manager(QObject* parent)
     : QObject(parent)
 {
     mutex = new QMutex;
+    reports_ = new VehicleReportStore(this);
+    connect(reports_, &VehicleReportStore::outbound, this, &mavlink_manager::report_request);
 }
 
 mavlink_manager::~mavlink_manager()
 {
+    delete reports_;
+    qDeleteAll(msgs);
     delete mutex;
 }
 
@@ -454,10 +513,7 @@ static void appendTaggedSamplesFromMessage(const mavlink_message_t* msg, qint64 
     const mavlink_message_info_t* mi = mavlink_get_message_info(const_cast<mavlink_message_t*>(msg));
     if (!mi) return;
 
-    const QString base = QString("mavlink/%1/%2/%3/")
-            .arg(msg->sysid)
-            .arg(msg->compid)
-            .arg(msg->msgid);
+    const QString base = mavlinkPlotPrefix(*msg);
 
     const auto taggedIds = PlotSignalRegistry::instance().taggedIdsByPrefix(base);
     if (taggedIds.isEmpty()) return;
@@ -465,6 +521,8 @@ static void appendTaggedSamplesFromMessage(const mavlink_message_t* msg, qint64 
     for (const auto& id : taggedIds)
     {
         const QString fieldPath = id.mid(base.size()); // e.g., "x" or "x[2]"
+        const auto definition = mavlinkPlotDefinition(*msg, fieldPath);
+        PlotSignalRegistry::instance().updateLabel(id, definition.label);
 
         // Parse name and optional index
         QString fieldName = fieldPath;
@@ -507,14 +565,51 @@ static void appendTaggedSamplesFromMessage(const mavlink_message_t* msg, qint64 
 
 void mavlink_manager::clear(void)
 {
+    reports_->clear();
+    const auto oldSystems = get_sysids();
     mutex->lock();
-    while(msgs.count() > 0)
-    {
-        auto tmp = msgs.takeLast();
-        tmp->clear();
-        delete tmp;
+    qDeleteAll(msgs);
+    msgs.clear();
+    source_endpoints_.clear();
+    mutex->unlock();
+    for (auto sysid : oldSystems) emit compid_list_changed(sysid, {});
+    emit sysid_list_changed({});
+}
+
+bool mavlink_manager::update_from_source(quint64 source, void *message, qint64 timestamp, quint64 session)
+{
+    if (!message) return false;
+    const auto *msg = static_cast<mavlink_message_t *>(message);
+    const int endpoint = (int(msg->sysid) << 8) | msg->compid;
+    const bool added = !source_endpoints_[source].contains(endpoint);
+    source_endpoints_[source].insert(endpoint);
+    const mavlink_message_t snapshot = *msg;
+    reports_->ingest(source, session, snapshot, timestamp);
+    const bool result = update(message, timestamp);
+    if (added) emit source_endpoints_changed();
+    emit source_message(source, snapshot);
+    return result;
+}
+
+bool mavlink_manager::source_has_endpoint(quint64 source, uint8_t system, mavlink_enums::mavlink_component_id component)
+{
+    return source_endpoints_.value(source).contains((int(system) << 8) | int(component));
+}
+
+void mavlink_manager::remove_source(quint64 source)
+{
+    const auto oldSystems = get_sysids();
+    source_endpoints_.remove(source);
+    QSet<int> remaining;
+    for (const auto &endpoints : source_endpoints_) remaining.unite(endpoints);
+    mutex->lock();
+    for (int i = msgs.size() - 1; i >= 0; --i) {
+        const int key = (int(msgs[i]->sysid) << 8) | int(msgs[i]->compid);
+        if (!remaining.contains(key)) delete msgs.takeAt(i);
     }
     mutex->unlock();
+    for (auto sysid : oldSystems) emit compid_list_changed(sysid, get_compids(sysid));
+    emit sysid_list_changed(get_sysids());
 }
 
 unsigned int mavlink_manager::get_n()
@@ -548,6 +643,14 @@ bool mavlink_manager::get_ind(unsigned int& i, uint8_t sys_id_, mavlink_enums::m
     }
     mutex->unlock();
     return false;
+}
+
+QVector<QString> mavlink_manager::get_message_names(uint8_t sysid, mavlink_enums::mavlink_component_id compid)
+{
+    QVector<QString> result;
+    for (auto *aggregator : msgs)
+        if (aggregator->sysid == sysid && aggregator->compid == compid) aggregator->get_all(result);
+    return result;
 }
 
 QVector<uint8_t> mavlink_manager::get_sysids(void)
@@ -652,36 +755,36 @@ void mavlink_manager::relay_updated(uint8_t sysid_out, mavlink_enums::mavlink_co
     emit updated(sysid_out, compid_out, msg_name);
 }
 
-bool mavlink_manager::toggle_arm_state(QString port_name, uint8_t sys_id_, mavlink_enums::mavlink_component_id mav_component_, bool flag, bool force)
+bool mavlink_manager::toggle_arm_state(QString port, uint8_t system, mavlink_enums::mavlink_component_id component, bool armed, bool force)
 {
-    mutex->lock();
-    emit get_kgroundcontrol_settings(&kgroundcontrol_settings_);
-
-    // Prepare command for off-board mode
-    mavlink_command_long_t com = { 0 };
-    com.target_system    = sys_id_;
-    com.target_component = mav_component_;
-
-    com.command = MAV_CMD::MAV_CMD_COMPONENT_ARM_DISARM;
-    com.confirmation = 0;
-    com.param1 = (float) flag;
-    if (force) com.param2 = 21196;
-
-    // Encode
-    mavlink_message_t message;
-    mavlink_msg_command_long_encode(kgroundcontrol_settings_.sysid, kgroundcontrol_settings_.compid, &message, &com);
-
-    // Send the message
-    if (emit write_message(port_name, &message) > 0)
-    {
-        mutex->unlock();
-        return true;
+    return send_vehicle_command(port, system, component, MAV_CMD_COMPONENT_ARM_DISARM, armed ? 1.0f : 0.0f, force ? 21196.0f : 0.0f, 0);
+}
+bool mavlink_manager::terminate_flight(QString port,uint8_t system,mavlink_enums::mavlink_component_id component)
+{
+    return send_vehicle_command(port,system,component,MAV_CMD_DO_FLIGHTTERMINATION,1,0,0);
+}
+bool mavlink_manager::send_mode_command(QString port, uint8_t system, mavlink_enums::mavlink_component_id component,
+                                      uint16_t command, float p1, float p2, float p3)
+{
+    if (command != MAV_CMD_REQUEST_MESSAGE && command != MAV_CMD_DO_SET_MODE && command != MAV_CMD_DO_SET_STANDARD_MODE) return false;
+    return send_vehicle_command(port,system,component,command,p1,p2,p3);
+}
+bool mavlink_manager::send_vehicle_command(QString port,uint8_t system,mavlink_enums::mavlink_component_id component,
+    uint16_t command,float p1,float p2,float p3)
+{
+    if (!(emit target_available(port,system,component))) return false;
+    if (command != MAV_CMD_REQUEST_MESSAGE) {
+        mavlink_message_t message{}; CQueue<qint64> timestamps(1);
+        if (!get_msg(system,component,"HEARTBEAT",&message,timestamps)) return false;
+        mavlink_heartbeat_t heartbeat{};mavlink_msg_heartbeat_decode(&message,&heartbeat);
+        if (heartbeat.autopilot == MAV_AUTOPILOT_INVALID || heartbeat.type == MAV_TYPE_GCS) return false;
     }
-    else
-    {
-        mutex->unlock();
-        return false;
-    }
+    kgroundcontrol_settings settings; emit get_kgroundcontrol_settings(&settings);
+    mavlink_message_t message{};
+    mavlink_msg_command_long_pack(settings.sysid,settings.compid,&message,system,static_cast<uint8_t>(component),command,0,p1,p2,p3,0,0,0,0);
+    if ((emit write_message(port,&message)) <= 0) return false;
+    if(command!=MAV_CMD_REQUEST_MESSAGE) reports_->noteCommand(emit connection_id(port),system,static_cast<uint8_t>(component),command,p1,p2,p3);
+    return true;
 }
 bool mavlink_manager::get_msg(uint8_t sys_id_, mavlink_enums::mavlink_component_id mav_component_, QString msg_name, void *msg_out, CQueue<qint64> &timestamps_out)
 {
@@ -689,9 +792,9 @@ bool mavlink_manager::get_msg(uint8_t sys_id_, mavlink_enums::mavlink_component_
     if (get_ind(i, sys_id_, mav_component_))
     {
         mutex->lock();
-        msgs[i]->get_msg(msg_name, msg_out, timestamps_out);
+        const bool found = msgs[i]->get_msg(msg_name, msg_out, timestamps_out);
         mutex->unlock();
-        return true;
+        return found;
     }
     return false;
 }
@@ -700,6 +803,7 @@ void mavlink_manager::update_kgroundcontrol_settings(kgroundcontrol_settings* kg
 {
     mutex->lock();
     kgroundcontrol_settings_ = *kground_control_settings_in_;
+    reports_->configure(kgroundcontrol_settings_.vehicle_report_history_limit, kgroundcontrol_settings_.sysid, kgroundcontrol_settings_.compid);
     mutex->unlock();
 }
 
@@ -820,7 +924,7 @@ static QString itemPath(QTreeWidgetItem* item)
 {
     QStringList parts;
     for (QTreeWidgetItem* it = item; it; it = it->parent()) {
-        parts.prepend(it->text(0));
+        parts.prepend(it->data(0, Qt::UserRole).isValid() ? it->data(0, Qt::UserRole).toString() : it->text(0));
     }
     return parts.join("/");
 }
@@ -875,13 +979,26 @@ static inline bool isNumericMavType(uint8_t t)
     }
 }
 
+static QList<QTreeWidgetItem*> detailMessageRoots(QTreeWidget* tree)
+{
+    QList<QTreeWidgetItem*> roots;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        auto* root = tree->topLevelItem(i);
+        if (root->text(0) == "DEBUG_FLOAT_ARRAY") {
+            for (int j = 0; j < root->childCount(); ++j) roots.append(root->child(j));
+        } else roots.append(root);
+    }
+    return roots;
+}
+
 // Fast path: update only Value cells, keep Plot checkbox widgets intact
 static void updateDetailTreeValues(QTreeWidget* tree, const QVector<QPair<QString, mavlink_message_t>>& entries)
 {
     if (!tree) return;
-    if (tree->topLevelItemCount() != entries.size()) return;
+    const auto roots = detailMessageRoots(tree);
+    if (roots.size() != entries.size()) return;
     for (int mIdx = 0; mIdx < entries.size(); ++mIdx) {
-        QTreeWidgetItem* root = tree->topLevelItem(mIdx);
+        QTreeWidgetItem* root = roots[mIdx];
         if (!root) continue;
         const mavlink_message_t& m = entries[mIdx].second;
         const mavlink_message_info_t* mi = mavlink_get_message_info(const_cast<mavlink_message_t*>(&m));
@@ -910,7 +1027,7 @@ static void fillDetailTree(QTreeWidget* tree, const QVector<QPair<QString, mavli
 {
     if (!tree) return;
     // If titles match, only update Value cells and return (preserve checkboxes & scroll)
-    QStringList oldTitles; for (int i = 0; i < tree->topLevelItemCount(); ++i) oldTitles << tree->topLevelItem(i)->text(0);
+    QStringList oldTitles; for (auto* root : detailMessageRoots(tree)) oldTitles << root->text(0);
     QStringList newTitles; for (const auto& p : entries) newTitles << p.first;
     if (!oldTitles.isEmpty() && oldTitles == newTitles) { updateDetailTreeValues(tree, entries); return; }
 
@@ -930,13 +1047,21 @@ static void fillDetailTree(QTreeWidget* tree, const QVector<QPair<QString, mavli
     const QPalette pal = tree->palette();
     const QBrush headerBrush = pal.alternateBase();
 
+    QTreeWidgetItem* debugRoot = nullptr;
     auto addMessage = [&](const QString& title, const mavlink_message_t& m) {
         const mavlink_message_info_t* mi = mavlink_get_message_info(const_cast<mavlink_message_t*>(&m));
         if (!mi) return;
         QTreeWidgetItem* root = nullptr;
         // Always create a header item for consistency (even single message)
-        root = new QTreeWidgetItem(tree);
+        if (m.msgid == MAVLINK_MSG_ID_DEBUG_FLOAT_ARRAY) {
+            if (!debugRoot) {
+                debugRoot = new QTreeWidgetItem(tree);
+                debugRoot->setText(0, "DEBUG_FLOAT_ARRAY");
+            }
+            root = new QTreeWidgetItem(debugRoot);
+        } else root = new QTreeWidgetItem(tree);
         root->setText(0, title);
+        root->setData(0, Qt::UserRole, mavlinkPlotPrefix(m));
         QTreeWidget* parentTree = tree;
         QTreeWidgetItem* parentItem = root;
 
@@ -954,17 +1079,8 @@ static void fillDetailTree(QTreeWidget* tree, const QVector<QPair<QString, mavli
                 // Add checkbox for numeric scalars via widget for reliable interaction
                 if (isNumericMavType(f->type)) {
                     const QString fieldPath = QString::fromLatin1(f->name);
-                    const QString id = QString("mavlink/%1/%2/%3/%4")
-                            .arg(m.sysid)
-                            .arg(m.compid)
-                            .arg(m.msgid)
-                            .arg(fieldPath);
-                    const QString label = QString("MAVLink | %1/%2 %3.%4")
-                        .arg(m.sysid)
-                        .arg(m.compid)
-                        .arg(QString::fromLatin1(mi->name))
-                        .arg(fieldPath);
-                    QCheckBox* cb = plot_signal_ui_helpers::createPlotCheckBox(tree, id, label);
+                    const auto definition = mavlinkPlotDefinition(m, fieldPath);
+                    QCheckBox* cb = plot_signal_ui_helpers::createPlotCheckBox(tree, definition.id, definition.label);
                     tree->setItemWidget(item, 2, cb);
                 }
             }
@@ -979,17 +1095,8 @@ static void fillDetailTree(QTreeWidget* tree, const QVector<QPair<QString, mavli
                     child->setText(1, v);
                     if (isNumericMavType(f->type)) {
                         const QString fieldPath = QString::fromLatin1(f->name) + QString("[%1]").arg(idx);
-                        const QString id = QString("mavlink/%1/%2/%3/%4")
-                                .arg(m.sysid)
-                                .arg(m.compid)
-                                .arg(m.msgid)
-                                .arg(fieldPath);
-                        const QString label = QString("MAVLink | %1/%2 %3.%4")
-                            .arg(m.sysid)
-                            .arg(m.compid)
-                            .arg(QString::fromLatin1(mi->name))
-                            .arg(fieldPath);
-                        QCheckBox* cb = plot_signal_ui_helpers::createPlotCheckBox(tree, id, label);
+                        const auto definition = mavlinkPlotDefinition(m, fieldPath);
+                        QCheckBox* cb = plot_signal_ui_helpers::createPlotCheckBox(tree, definition.id, definition.label);
                         tree->setItemWidget(child, 2, cb);
                     }
                 }
@@ -1004,7 +1111,7 @@ static void fillDetailTree(QTreeWidget* tree, const QVector<QPair<QString, mavli
         // Build subtree
         addMessage(p.first, p.second);
         // Color header row gray (always present now)
-        QTreeWidgetItem* root = tree->topLevelItem(tree->topLevelItemCount() - 1);
+        QTreeWidgetItem* root = detailMessageRoots(tree).last();
         if (root) {
             const int cols = tree->columnCount();
             for (int c = 0; c < cols; ++c) root->setBackground(c, headerBrush);
@@ -1033,9 +1140,58 @@ MavlinkInspector::MavlinkInspector(QWidget *parent)
     , ui(new Ui::MavlinkInspector)
 {
     ui->setupUi(this);
+    ui->textBrowser_5->hide();
+    ui->verticalLayout_4->removeWidget(ui->cmbx_port_name);
+    ui->horizontalLayout_8->insertWidget(0, ui->cmbx_port_name, 1);
     setWindowFlags(Qt::Window);
     setWindowIcon(QIcon(":/resources/Images/Logo/KGC_Logo.png"));
     setWindowTitle("Mavlink Inspector");
+    flight_modes_ = new FlightModeControls(ui->vehicle_commands_content);
+    set_command_button_active(ui->btn_arm, false);
+    set_command_button_active(ui->btn_disarm, false);
+    auto *modeScroll = new QScrollArea(ui->vehicle_commands_content);
+    modeScroll->setObjectName("flightModesScroll");
+    modeScroll->setWidgetResizable(true);
+    modeScroll->setFrameShape(QFrame::NoFrame);
+    modeScroll->setMinimumHeight(90);
+    modeScroll->setWidget(flight_modes_);
+    ui->verticalLayout_5->addWidget(modeScroll, 1);
+    vehicle_reports_ = new VehicleReportsView(ui->scrollAreaWidgetContents_2);
+    auto *commandReports = new QSplitter(Qt::Vertical, ui->scrollAreaWidgetContents_2);
+    commandReports->setObjectName("commandReportsSplitter");
+    commandReports->setChildrenCollapsible(false);
+    ui->verticalLayout_6->removeWidget(ui->groupBox_vehicle_commands);
+    delete ui->verticalLayout_6->takeAt(ui->verticalLayout_6->count() - 1);
+    commandReports->addWidget(ui->groupBox_vehicle_commands);
+    commandReports->addWidget(vehicle_reports_);
+    commandReports->setStretchFactor(0, 1); commandReports->setStretchFactor(1, 2);
+    commandReports->setSizes({260, 420});
+    connect(vehicle_reports_->findChild<CollapsibleGroup *>("vehicleReportsGroup"), &CollapsibleGroup::collapsedChanged, commandReports, [commandReports](bool collapsed) {
+        if (!collapsed) commandReports->setSizes({260, 420});
+    });
+    ui->verticalLayout_6->addWidget(commandReports, 1);
+    ui->verticalLayout_6->addStretch(0);
+    vehicle_reports_->setLinkNameResolver([this](quint64 id) { return emit connection_name(id); });
+    connect(flight_modes_, &FlightModeControls::sendCommand, this,
+            [this](QString port, uint8_t system, uint8_t component, uint16_t command, float p1, float p2, float p3) {
+        return emit send_mode_command(port, system, static_cast<mavlink_enums::mavlink_component_id>(component), command, p1, p2, p3);
+    });
+    connect(flight_modes_, &FlightModeControls::bindingAssigned, this, [this](const ButtonInput &input) {
+        if (arm_input_.valid() && arm_input_ == input) bind_input(true, false);
+        if (disarm_input_.valid() && disarm_input_ == input) bind_input(false, false);
+    });
+    auto *inputs = ButtonInputs::instance();
+    connect(inputs, &ButtonInputs::pressed, this, [this, inputs](const ButtonInput &input) {
+        if (!isVisible() || !ui->groupBox_vehicle_commands->isEnabled() || inputs->capturing()) return;
+        if (arm_input_.valid() && input == arm_input_) on_btn_arm_clicked();
+        else if (disarm_input_.valid() && input == disarm_input_) on_btn_disarm_clicked();
+    });
+    connect(inputs, &ButtonInputs::deviceRemoved, this, [this](int id) {
+        if ((arm_input_.kind == ButtonInput::Joystick || arm_input_.kind == ButtonInput::Hat) && arm_input_.device == id)
+            bind_input(true, false);
+        if ((disarm_input_.kind == ButtonInput::Joystick || disarm_input_.kind == ButtonInput::Hat) && disarm_input_.device == id)
+            bind_input(false, false);
+    });
     main_container = new QWidget();
     ui->scrollArea->setWidget(main_container);
     main_layout = new QVBoxLayout(main_container);
@@ -1053,6 +1209,7 @@ MavlinkInspector::MavlinkInspector(QWidget *parent)
             Qt::QueuedConnection);
 
     on_btn_refresh_port_names_clicked();
+    connect(ui->cmbx_port_name, &QComboBox::currentTextChanged, this, &MavlinkInspector::on_btn_refresh_port_names_clicked);
     // Self-signal -> self-slot that touch UI must also be queued because signals may be emitted from worker thread
     connect(this, &MavlinkInspector::heartbeat_updated,
         this, &MavlinkInspector::update_arm_state,
@@ -1089,15 +1246,14 @@ MavlinkInspector::MavlinkInspector(QWidget *parent)
         plot_signal_ui_helpers::syncPlotCheckBoxes(ui->tree_msg_browser);
     });
 
-    // Prefer left pane over right pane in the top splitter
+    // Reserve more space for commands and reports by default.
     if (ui->splitter_mid) {
         ui->splitter_mid->setChildrenCollapsible(false);
-        ui->splitter_mid->setStretchFactor(0, 4); // left grows more
-        ui->splitter_mid->setStretchFactor(1, 1); // right grows less
-        // Relax right pane minimum width so left can expand naturally
-        if (ui->scrollArea_cmds) ui->scrollArea_cmds->setMinimumWidth(140);
+        ui->splitter_mid->setStretchFactor(0, 1);
+        ui->splitter_mid->setStretchFactor(1, 2);
+        if (ui->scrollArea_cmds) ui->scrollArea_cmds->setMinimumWidth(240);
         // Provide an initial size ratio (will adapt with stretch factors on resize)
-        QList<int> sizes; sizes << 400 << 240; // left, right
+        QList<int> sizes; sizes << 260 << 520;
         ui->splitter_mid->setSizes(sizes);
     }
 }
@@ -1130,76 +1286,69 @@ MavlinkInspector::~MavlinkInspector()
     delete ui;
 }
 
+void MavlinkInspector::closeEvent(QCloseEvent *event)
+{
+    for (auto *dialog : findChildren<KeyBindDialog *>()) dialog->reject();
+    bind_input(true, false);
+    bind_input(false, false);
+    flight_modes_->clearBindings();
+    QWidget::closeEvent(event);
+}
+
+void MavlinkInspector::refresh_sources()
+{
+    const QString oldSystem = ui->cmbx_sysid->currentText();
+    const QString oldComponent = ui->cmbx_compid->currentText();
+    QStringList systems;
+    for (auto id : emit get_sysids()) systems.append(QString::number(id));
+    source_selection::sync_target(ui->cmbx_sysid, systems);
+    QStringList components;
+    if (ui->cmbx_sysid->currentIndex() >= 0)
+        for (auto id : emit get_compids(ui->cmbx_sysid->currentText().toUInt()))
+            components.append(mavlink_enums::component_label(id));
+    source_selection::sync_target(ui->cmbx_compid, components);
+    if (oldSystem != ui->cmbx_sysid->currentText() || oldComponent != ui->cmbx_compid->currentText()
+        || systems.isEmpty() || components.isEmpty()) {
+        clear_msg_list_container();
+        if (ui->tree_msg_browser) ui->tree_msg_browser->clear();
+        old_heartbeat = {};
+        have_heartbeat_ = false;
+        heartbeat_target_.clear();
+    }
+    mavlink_enums::mavlink_component_id component{};
+    if (ui->cmbx_sysid->currentIndex() >= 0 &&
+        mavlink_enums::get_compid(component, ui->cmbx_compid->currentText())) {
+        const auto system = static_cast<uint8_t>(ui->cmbx_sysid->currentText().toUInt());
+        for (const auto &name : emit get_message_names(system, component))
+            if (!names.contains(name)) addbutton(system, component, name);
+    }
+    on_btn_refresh_port_names_clicked();
+}
+
+void MavlinkInspector::observe_source_message(quint64 source, const mavlink_message_t &message)
+{
+    mavlink_enums::mavlink_component_id component{};
+    if (message.msgid == MAVLINK_MSG_ID_HEARTBEAT && source == (emit connection_id(ui->cmbx_port_name->currentText())) &&
+        message.sysid == ui->cmbx_sysid->currentText().toUInt() &&
+        mavlink_enums::get_compid(component, ui->cmbx_compid->currentText()) && message.compid == static_cast<uint8_t>(component)) {
+        mavlink_msg_heartbeat_decode(&message, &old_heartbeat);
+        heartbeat_target_ = QString::number(source) + "/" + QString::number(message.sysid) + "/" + QString::number(message.compid);
+        have_heartbeat_ = true;
+        on_btn_refresh_port_names_clicked();
+        update_arm_state();
+    }
+    flight_modes_->observe(source, message);
+}
+
 bool MavlinkInspector::process_new_msg(uint8_t sysid_, mavlink_enums::mavlink_component_id compid_, QString msg_name)
 {
-    if (!msg_name.isEmpty())
-    {
-        mutex->lock();
-        if (ui->cmbx_sysid->count() < 1) //we just started, there is nothing in the selection
-        {
-            //simply add this as the first message
-            ui->cmbx_sysid->addItem(QString::number(sysid_)); //this will trigger a full cleanup
-            ui->cmbx_compid->addItem(enum_helpers::value2key(compid_)); //this should not clean anything extra, but just in case
-
-            addbutton(sysid_, compid_, msg_name);
-            mutex->unlock();
-
-            on_btn_refresh_port_names_clicked();
-            return true;
-        }
-        else
-        {
-            // first, we need to make sure the sysid list is updated:
-            if (ui->cmbx_sysid->findText(QString::number(sysid_), Qt::MatchExactly) == -1)
-            {
-                ui->cmbx_sysid->addItem(QString::number(sysid_)); //update list, but don't select new item
-                //don't add anything, we can skip the rest for now (we sected some other sysid)
-                mutex->unlock();
-                return false;
-            }
-
-
-            //next, we want to update list of mavlink packets, but only for current selection of sysid
-            if (ui->cmbx_sysid->currentText().toUInt() == sysid_) //sysid matches selection
-            {
-                QString mav_compoennt_qstr_ = enum_helpers::value2key(compid_);
-                if (ui->cmbx_compid->findText(mav_compoennt_qstr_,Qt::MatchExactly) == -1) //new compid
-                {
-                    ui->cmbx_compid->addItem(mav_compoennt_qstr_);//update list, but don't select new item
-                    //don't add anything, we can skip the rest for now (we sected some other compid)
-                    mutex->unlock();
-                    return false;
-                }
-
-                //check if selected this compid
-                if (ui->cmbx_compid->currentText() == mav_compoennt_qstr_)
-                {
-                    //we need to scan for the created buttons
-                    bool msg_exists = false;
-                    for (int i = 0; i < names.size(); i++)
-                    {
-                        if (names[i] == msg_name)
-                        {
-                            msg_exists = true;
-                            break;
-                        }
-                    }
-                    if (!msg_exists)
-                    {
-                        names.push_back(msg_name);
-                        addbutton(sysid_, compid_, msg_name);
-                        mutex->unlock();
-                        return true;
-                    }
-                    else emit seen_msg_processed(sysid_, compid_, msg_name);;
-                }
-            }
-            mutex->unlock();
-        }
-
-
-    }
-    return false;
+    // Availability comes from the manager snapshot, not delayed message notifications.
+    if (!(emit get_sysids()).contains(sysid_) || !(emit get_compids(sysid_)).contains(compid_)) return false;
+    if (ui->cmbx_sysid->currentText().toUInt() != sysid_ ||
+        ui->cmbx_compid->currentText() != mavlink_enums::component_label(compid_) || msg_name.isEmpty()) return false;
+    if (!names.contains(msg_name)) addbutton(sysid_, compid_, msg_name);
+    else emit seen_msg_processed(sysid_, compid_, msg_name);
+    return true;
 }
 
 void MavlinkInspector::addbutton(uint8_t sysid_, mavlink_enums::mavlink_component_id compid_, QString msg_name)
@@ -1332,28 +1481,26 @@ bool MavlinkInspector::update_msg_list_visuals(void)
             return tau_low + t * (tau_high - tau_low);
         };
 
-        // Decay time constant based on current displayed rate's period; ensures slow signals decay smoothly
-        auto decay_tau = [](double last_rate_hz) -> double {
-            if (last_rate_hz <= 1.0e-6) return 0.3; // small default when already near zero
-            const double period_s = 1.0 / last_rate_hz;
-            // decay roughly over ~0.75 periods, bounded for stability
-            double tau = 0.75 * period_s;
-            if (tau < 0.15) tau = 0.15;
-            if (tau > 1.8)  tau = 1.8;
-            return tau;
-        };
-
-        // Adaptive display with timeout + linear decay for sporadic signals
+        // Preserve live smoothing; apply proportional decay only after a stale timeout.
         const qint64 last_seen_ms = last_seen_ms_by_key.value(key, now_ms);
         const qint64 stale_ms = now_ms - last_seen_ms;
-        const qint64 timeout_ms = 2500;          // start artificial decay after 2.5s without new messages
-        const double linear_decay_hz_per_s = 1.0; // drop 1.0 Hz per second
+        // Keep the proven 2.5s tolerance for transport batching. Slow streams get
+        // three expected periods, using the last observed cadence rather than
+        // the decaying display value (which would keep extending the timeout).
+        if (have_intervals && t_last_ms != last_rate_timestamp_by_key.value(key, -1)) {
+            last_rate_timestamp_by_key[key] = t_last_ms;
+            last_measured_rate_by_key[key] = base_rate_hz;
+        }
+        const double measured_rate = last_measured_rate_by_key.value(key, 0.0);
+        const double timeout_ms = measured_rate > 0.0
+            ? std::max(2500.0, 3000.0 / measured_rate) : 2500.0;
 
         double new_rate = prev_rate;
         if (stale_ms > timeout_ms)
         {
-            // Apply linear decay after timeout regardless of base intervals
-            new_rate = prev_rate - linear_decay_hz_per_s * dt_update_s;
+            // Proportional decay clears high and low rates in comparable time.
+            // Preserve the existing live estimator; only change stopped-stream behavior.
+            new_rate = prev_rate * std::exp(-dt_update_s / 0.25);
         }
         else if (have_intervals)
         {
@@ -1407,7 +1554,20 @@ bool MavlinkInspector::update_msg_list_visuals(void)
         {
             detailed_data_printed = true;
             mavlink_message_t mcache; item->get_msg(&mcache);
-            detail_entries.append(qMakePair(item->name, mcache));
+            if (mcache.msgid == MAVLINK_MSG_ID_DEBUG_FLOAT_ARRAY) {
+                const auto arrays = emit request_debug_arrays(item->sysid, item->compid);
+                for (auto it = arrays.cbegin(); it != arrays.cend(); ++it) {
+                    char name[10]{};
+                    mavlink_msg_debug_float_array_get_name(&it->message, name);
+                    int length = 0;
+                    while (length < 10 && name[length] != '\0') ++length;
+                    const QString label = QString::fromLatin1(name, length);
+                    const QString title = QString::number(it.key()) + (label.isEmpty() ? QString() : ": " + label);
+                    detail_entries.append(qMakePair(title, it->message));
+                }
+            } else {
+                detail_entries.append(qMakePair(item->name, mcache));
+            }
         }
     }
     mutex->unlock();
@@ -1431,11 +1591,9 @@ bool MavlinkInspector::update_msg_list_visuals(void)
 
 void MavlinkInspector::update_arm_state(void)
 {
-    //mutex->lock();
-    ui->txt_armed_state->clear();
-    if (old_heartbeat.base_mode & MAV_MODE_FLAG_DECODE_POSITION_SAFETY) ui->txt_armed_state->setText("ARMED");
-    else ui->txt_armed_state->setText("DISARMED");
-    //mutex->unlock();
+    const bool armed = old_heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED;
+    set_command_button_active(ui->btn_arm, have_heartbeat_ && armed);
+    set_command_button_active(ui->btn_disarm, have_heartbeat_ && !armed);
 }
 
 void MavlinkInspector::update_msg_browser(QString)
@@ -1459,33 +1617,35 @@ void MavlinkInspector::on_btn_clear_clicked()
     clear_sysid_list();
     clear_compid_list();
     clear_msg_list_container();
-    ui->scrollArea_cmds->setVisible(false);
-    ui->groupBox_vehicle_commands->setVisible(false);
+    ui->scrollArea_cmds->setVisible(true);
 
     emit clear_mav_manager();
 }
 
-void MavlinkInspector::on_cmbx_sysid_currentTextChanged(const QString &arg1)
+void MavlinkInspector::on_cmbx_sysid_currentTextChanged(const QString &)
 {
     clear_compid_list();
     clear_msg_list_container();
+    refresh_sources();
 }
 
-
-void MavlinkInspector::on_cmbx_compid_currentTextChanged(const QString &arg1)
+void MavlinkInspector::on_cmbx_compid_currentTextChanged(const QString &)
 {
     clear_msg_list_container();
+    refresh_sources();
 }
 
 void MavlinkInspector::clear_sysid_list(void)
 {
     //mutex->lock();
+    const QSignalBlocker blocker(ui->cmbx_sysid);
     ui->cmbx_sysid->clear();
     //mutex->unlock();
 }
 void MavlinkInspector::clear_compid_list(void)
 {
     //mutex->lock();
+    const QSignalBlocker blocker(ui->cmbx_compid);
     ui->cmbx_compid->clear();
     //mutex->unlock();
 }
@@ -1498,6 +1658,8 @@ void MavlinkInspector::clear_msg_list_container(void)
     }
     names.clear();
     last_seen_ms_by_key.clear();
+    last_rate_timestamp_by_key.clear();
+    last_measured_rate_by_key.clear();
 
     //start fresh:    
     main_container = new QWidget();
@@ -1509,7 +1671,8 @@ void MavlinkInspector::on_btn_arm_clicked()
 {
     mutex->lock();
     mavlink_enums::mavlink_component_id comp_id;
-    if (mavlink_enums::get_compid(comp_id, ui->cmbx_compid->currentText()))
+    if (ui->cmbx_port_name->currentIndex() >= 0 && ui->cmbx_sysid->currentIndex() >= 0 &&
+        mavlink_enums::get_compid(comp_id, ui->cmbx_compid->currentText()))
     {
         emit toggle_arm_state(\
             ui->cmbx_port_name->currentText(),\
@@ -1526,7 +1689,8 @@ void MavlinkInspector::on_btn_disarm_clicked()
 {
     mutex->lock();
     mavlink_enums::mavlink_component_id comp_id;
-    if (mavlink_enums::get_compid(comp_id, ui->cmbx_compid->currentText()))
+    if (ui->cmbx_port_name->currentIndex() >= 0 && ui->cmbx_sysid->currentIndex() >= 0 &&
+        mavlink_enums::get_compid(comp_id, ui->cmbx_compid->currentText()))
     {
         emit toggle_arm_state(\
             ui->cmbx_port_name->currentText(),\
@@ -1543,70 +1707,74 @@ void MavlinkInspector::on_btn_disarm_clicked()
 
 void MavlinkInspector::on_btn_refresh_port_names_clicked()
 {
-    QVector<QString> port_names = emit get_port_names();
-    mutex->lock();
-    ui->cmbx_port_name->clear();
-    ui->scrollArea_cmds->setVisible(false);
-    ui->groupBox_vehicle_commands->setVisible(false);
-
-    if (port_names.length() > 0 && ui->cmbx_sysid->count() > 0 && ui->cmbx_compid->count() > 0)
-    {
-        ui->cmbx_port_name->addItems(port_names);
-        ui->scrollArea_cmds->setVisible(true);
-        ui->groupBox_vehicle_commands->setVisible(true);
+    const auto ports = emit get_port_names();
+    source_selection::sync_target(ui->cmbx_port_name, QStringList(ports.begin(), ports.end()));
+    mavlink_enums::mavlink_component_id component{};
+    const bool componentSelected = ui->cmbx_compid->currentIndex() >= 0 &&
+        mavlink_enums::get_compid(component, ui->cmbx_compid->currentText());
+    const bool reachable = ui->cmbx_port_name->currentIndex() >= 0 &&
+        ui->cmbx_sysid->currentIndex() >= 0 && componentSelected &&
+        (emit target_available(ui->cmbx_port_name->currentText(), ui->cmbx_sysid->currentText().toUInt(), component));
+    vehicle_reports_->setTarget(ui->cmbx_sysid->currentIndex() >= 0 ? ui->cmbx_sysid->currentText().toInt() : -1,
+        componentSelected ? static_cast<int>(component) : -1);
+    const quint64 connection = emit connection_id(ui->cmbx_port_name->currentText());
+    const QString target = QString::number(connection) + "/" + ui->cmbx_sysid->currentText() + "/" + QString::number(static_cast<uint8_t>(component));
+    if (reachable) {
+        mavlink_message_t heartbeat{};
+        CQueue<qint64> timestamps(1);
+        if (emit request_get_msg(ui->cmbx_sysid->currentText().toUInt(), component, "HEARTBEAT", &heartbeat, timestamps)) {
+            mavlink_msg_heartbeat_decode(&heartbeat, &old_heartbeat);
+            have_heartbeat_ = true;
+            heartbeat_target_ = target;
+        }
     }
-    mutex->unlock();
+    const bool available = reachable && have_heartbeat_ && heartbeat_target_ == target &&
+        old_heartbeat.autopilot != MAV_AUTOPILOT_INVALID && old_heartbeat.type != MAV_TYPE_GCS;
+    ui->scrollArea_cmds->setVisible(true);
+    ui->groupBox_vehicle_commands->setVisible(true);
+    ui->groupBox_vehicle_commands->setTitle(available ? "Vehicle Commands" : "Vehicle Commands: UNAVAILABLE");
+    ui->vehicle_commands_content->setVisible(available);
+    ui->groupBox_vehicle_commands->setMaximumHeight(available ? QWIDGETSIZE_MAX : ui->groupBox_vehicle_commands->sizeHint().height());
+    ui->groupBox_vehicle_commands->setEnabled(available);
+    ui->btn_arm->setEnabled(available);
+    ui->btn_disarm->setEnabled(available);
+    const QString unavailable = available ? QString() : QStringLiteral("Select an enabled port that has received telemetry from this vehicle/component.");
+    ui->btn_arm->setToolTip(unavailable);
+    ui->btn_disarm->setToolTip(unavailable);
+    flight_modes_->setTarget(ui->cmbx_port_name->currentText(), connection,
+        ui->cmbx_sysid->currentText().toUInt(), ui->cmbx_compid->currentIndex() >= 0 ? static_cast<uint8_t>(component) : 0, available);
+    update_arm_state();
 }
-
 
 void MavlinkInspector::on_checkBox_arm_bind_clicked(bool checked)
 {
-    if (checked)
-    {
-        KeyBindDialog* key_bind_dialog_ = new KeyBindDialog(this);
-        key_bind_dialog_->setAttribute(Qt::WidgetAttribute::WA_DeleteOnClose, true); //this will do cleanup automatically on closure of its window
-        connect(key_bind_dialog_, &KeyBindDialog::pass_key_string, this, [this](QString key_)
-            {
-                if (arm_key_bind == NULL) delete arm_key_bind;
-                arm_key_bind = new QShortcut(QKeySequence(key_), this);
-                connect(arm_key_bind, &QShortcut::activated, this, &MavlinkInspector::on_btn_arm_clicked);
-                ui->checkBox_arm_bind->setChecked(true);
-            }, Qt::SingleShotConnection);
-        ui->checkBox_arm_bind->setChecked(false);
-        key_bind_dialog_->show();
-
-    }
-    else if (arm_key_bind != NULL)
-    {
-        disconnect(arm_key_bind, &QShortcut::activated, this, &MavlinkInspector::on_btn_arm_clicked);
-        delete arm_key_bind;
-        arm_key_bind = nullptr;
-    }
+    bind_input(true, checked);
 }
 
 
 void MavlinkInspector::on_checkBox_disarm_bind_clicked(bool checked)
 {
-    if (checked)
-    {
-        KeyBindDialog* key_bind_dialog_ = new KeyBindDialog(this);
-        key_bind_dialog_->setAttribute(Qt::WidgetAttribute::WA_DeleteOnClose, true); //this will do cleanup automatically on closure of its window
-        connect(key_bind_dialog_, &KeyBindDialog::pass_key_string, this, [this](QString key_)
-            {
-                if (disarm_key_bind == NULL) delete disarm_key_bind;
-                disarm_key_bind = new QShortcut(QKeySequence(key_), this);
-                connect(disarm_key_bind, &QShortcut::activated, this, &MavlinkInspector::on_btn_disarm_clicked);
-                ui->checkBox_disarm_bind->setChecked(true);
-            }, Qt::SingleShotConnection);
-        ui->checkBox_disarm_bind->setChecked(false);
-        key_bind_dialog_->show();
+    bind_input(false, checked);
+}
 
-    }
-    else if (disarm_key_bind != NULL)
-    {
-        disconnect(disarm_key_bind, &QShortcut::activated, this, &MavlinkInspector::on_btn_disarm_clicked);
-        delete disarm_key_bind;
-        disarm_key_bind = nullptr;
-    }
+void MavlinkInspector::bind_input(bool arm, bool checked)
+{
+    auto *box = arm ? ui->checkBox_arm_bind : ui->checkBox_disarm_bind;
+    auto &binding = arm ? arm_input_ : disarm_input_;
+    binding = {};
+    box->setChecked(false);
+    box->setToolTip("Bind a keyboard, mouse, joystick or controller button for this window only.");
+    if (!checked) return;
+    auto *dialog = new KeyBindDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &KeyBindDialog::inputSelected, this, [this, arm, box](const ButtonInput &input) {
+        // One input cannot arm and disarm the same window simultaneously.
+        if (input == (arm ? disarm_input_ : arm_input_)) bind_input(!arm, false);
+        flight_modes_->clearBindingFor(input);
+        (arm ? arm_input_ : disarm_input_) = input;
+        box->setToolTip(input.label);
+        box->setChecked(true);
+    });
+    dialog->show();
 }
 

@@ -37,6 +37,7 @@
 #define CONNECTION_MANAGER_H
 
 #include <QListWidget>
+#include <QPointer>
 
 #include "hardware_io/generic_port.h"
 #include "mavlink_communication/mavlink_inspector.h"
@@ -62,7 +63,7 @@ public:
 
 signals:
     bool read_message(void* message, int mavlink_channel_);
-    bool message_received(void* message, qint64 msg_time_stamp);
+    bool message_received(void* message, qint64 msg_time_stamp, quint64 generation);
     int write_message(void* message);
 
 private:
@@ -127,6 +128,8 @@ signals:
     QString port_read_thread_settings_QString_request(void);
 
     void port_names_updated(QVector<QString> current_port_names);
+    void port_renamed(quint64 id, QString oldName, QString newName);
+    void connection_info_updated(quint64 id);
 
     int write_message(void* message);
 
@@ -149,7 +152,9 @@ public slots:
 
     bool switch_emit_heartbeat(QString port_name_, bool on_off_val);
     bool is_heartbeat_emited(QString port_name_);
-    bool write_mavlink_msg_2port(QString port_name_, void* msg_);
+    int write_mavlink_msg_2port(QString port_name_, void* msg_);
+    bool can_command(QString port, uint8_t system, mavlink_enums::mavlink_component_id component);
+    void write_report_request(quint64 connection, quint64 session, const QByteArray &bytes);
 
 
     QString get_port_settings_QString(QString port_name_);
@@ -170,12 +175,21 @@ public slots:
 
     bool get_ports(QVector<QString> &port_names_out, QVector<Generic_Port*> &Ports_out);//for external liking
     bool get_port(QString port_name, Generic_Port** port);
+    bool set_enabled(const QString &name, bool enabled);
+    bool is_enabled(const QString &name) const;
+    quint64 port_id(const QString &name) const;
+    QString port_name(quint64 id) const;
+    bool rename(quint64 id, const QString &name);
+    bool get_port_by_id(quint64 id, Generic_Port **port);
+    bool edit(const QString &name, connection_type type, void *settings,
+              generic_thread_settings *threadSettings);
 private:
 
     bool add_routing(QString src_port_name_, QString target_port_name);
     bool remove_routing(QString src_port_name_, QString target_port_name, bool clear_settings);
     void remove_routing(QString target_port_name, bool clear_settings);
 
+    QPointer<mavlink_manager> mavlink_manager_;
     QMutex* mutex;
     unsigned int n_connections = 0;
 
@@ -184,7 +198,17 @@ private:
     QVector<port_read_thread*> PortThreads;
     QVector<bool> heartbeat_emited;
 
-    QVector<QVector<QString>> routing_table;
+    QVector<QVector<quint64>> routing_table;
+    QHash<QString, quint64> name_ids_;
+    static QString name_key(const QString &name) {
+#ifdef Q_OS_WIN
+        return name.toCaseFolded();
+#else
+        return name;
+#endif
+    }
+    QHash<quint64, Generic_Port *> id_ports_;
+    void save_routing(int index);
 
     system_status_thread* systhread_ = nullptr;
 };

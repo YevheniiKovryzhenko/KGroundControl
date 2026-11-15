@@ -6,8 +6,8 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>445</width>
-    <height>408</height>
+    <width>860</width>
+    <height>640</height>
    </rect>
   </property>
   <property name="sizePolicy">
@@ -369,7 +369,7 @@
            <string>Refresh</string>
           </property>
                 <property name="toolTip">
-                 <string>Re-scan available serial ports</string>
+                 <string>Refresh available connections</string>
                 </property>
           </widget>
          </item>
@@ -378,7 +378,7 @@
         <item>
   <widget class="QComboBox" name="cmbx_port_name">
          <property name="toolTip">
-          <string>Serial port to write MAVLink commands</string>
+          <string>Connection used to send commands to the selected vehicle/component</string>
          </property>
          <property name="sizePolicy">
           <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
@@ -422,6 +422,13 @@
         <property name="title">
         <string>Vehicle Commands:</string>
         </property>
+        <layout class="QVBoxLayout" name="vehicle_commands_layout">
+         <property name="leftMargin"><number>3</number></property>
+         <property name="topMargin"><number>0</number></property>
+         <property name="rightMargin"><number>3</number></property>
+         <property name="bottomMargin"><number>3</number></property>
+         <item>
+          <widget class="QWidget" name="vehicle_commands_content">
         <layout class="QVBoxLayout" name="verticalLayout_5">
         <property name="leftMargin">
          <number>0</number>
@@ -435,133 +442,6 @@
         <property name="bottomMargin">
          <number>0</number>
         </property>
-        <item>
-         <layout class="QHBoxLayout" name="horizontalLayout_3">
-          <property name="spacing">
-          <number>0</number>
-          </property>
-          <property name="leftMargin">
-          <number>3</number>
-          </property>
-          <property name="rightMargin">
-          <number>3</number>
-          </property>
-          <item>
-          <widget class="QLabel" name="textBrowser_4">
-           <property name="sizePolicy">
-            <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
-            <horstretch>0</horstretch>
-            <verstretch>0</verstretch>
-            </sizepolicy>
-           </property>
-           <property name="minimumSize">
-            <size>
-            <width>125</width>
-            <height>30</height>
-            </size>
-           </property>
-           <property name="maximumSize">
-            <size>
-            <width>110</width>
-            <height>30</height>
-            </size>
-           </property>
-           <property name="sizeIncrement">
-            <size>
-            <width>0</width>
-            <height>0</height>
-            </size>
-           </property>
-           <property name="baseSize">
-            <size>
-            <width>0</width>
-            <height>0</height>
-            </size>
-           </property>
-           <property name="layoutDirection">
-            <enum>Qt::LeftToRight</enum>
-           </property>
-           <property name="autoFillBackground">
-            <bool>false</bool>
-           </property>
-           <property name="text">
-            <string>Current State:</string>
-           </property>
-          </widget>
-          </item>
-          <item>
-          <widget class="QTextBrowser" name="txt_armed_state">
-           <property name="sizePolicy">
-            <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
-            <horstretch>0</horstretch>
-            <verstretch>0</verstretch>
-            </sizepolicy>
-           </property>
-           <property name="minimumSize">
-            <size>
-            <width>0</width>
-            <height>30</height>
-            </size>
-           </property>
-           <property name="maximumSize">
-            <size>
-            <width>16777215</width>
-            <height>30</height>
-            </size>
-           </property>
-           <property name="sizeIncrement">
-            <size>
-            <width>0</width>
-            <height>0</height>
-            </size>
-           </property>
-           <property name="baseSize">
-            <size>
-            <width>0</width>
-            <height>0</height>
-            </size>
-           </property>
-           <property name="layoutDirection">
-            <enum>Qt::LeftToRight</enum>
-           </property>
-           <property name="autoFillBackground">
-            <bool>false</bool>
-           </property>
-           <property name="frameShape">
-            <enum>QFrame::NoFrame</enum>
-           </property>
-           <property name="frameShadow">
-            <enum>QFrame::Plain</enum>
-           </property>
-           <property name="verticalScrollBarPolicy">
-            <enum>Qt::ScrollBarAlwaysOff</enum>
-           </property>
-           <property name="horizontalScrollBarPolicy">
-            <enum>Qt::ScrollBarAlwaysOff</enum>
-           </property>
-           <property name="sizeAdjustPolicy">
-            <enum>QAbstractScrollArea::AdjustToContents</enum>
-           </property>
-           <property name="lineWrapMode">
-            <enum>QTextEdit::WidgetWidth</enum>
-           </property>
-           <property name="html">
-            <string>&lt;!DOCTYPE HTML PUBLIC &quot;-//W3C//DTD HTML 4.0//EN&quot; &quot;http://www.w3.org/TR/REC-html40/strict.dtd&quot;&gt;
-&lt;html&gt;&lt;head&gt;&lt;meta name=&quot;qrichtext&quot; content=&quot;1&quot; /&gt;&lt;meta charset=&quot;utf-8&quot; /&gt;&lt;style type=&quot;text/css&quot;&gt;
-p, li { white-space: pre-wrap; }
-hr { height: 1px; border-width: 0; }
-li.unchecked::marker { content: &quot;\2610&quot;; }
-li.checked::marker { content: &quot;\2612&quot;; }
-&lt;/style&gt;&lt;/head&gt;&lt;body&gt;
-&lt;p style=&quot; margin:0;&quot;&gt;DISARMED&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
-           </property>
-           <property name="textInteractionFlags">
-            <set>Qt::NoTextInteraction</set>
-           </property>
-          </widget>
-          </item>
-         </layout>
-        </item>
         <item>
          <layout class="QHBoxLayout" name="horizontalLayout_6">
           <property name="spacing">
@@ -672,6 +552,9 @@ li.checked::marker { content: &quot;\2612&quot;; }
           </item>
          </layout>
         </item>
+        </layout>
+          </widget>
+         </item>
         </layout>
        </widget>
       </item>

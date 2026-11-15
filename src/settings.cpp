@@ -155,6 +155,7 @@ void serial_settings::save(QSettings &settings)
     settings.setValue("DataBits", static_cast<int32_t>(DataBits));
     settings.setValue("Parity", static_cast<int32_t>(Parity));
     settings.setValue("FlowControl", static_cast<int32_t>(FlowControl));
+    settings.setValue("StopBits", static_cast<int32_t>(StopBits));
     settings.endGroup();
 }
 bool serial_settings::load(QSettings &settings)
@@ -172,6 +173,7 @@ bool serial_settings::load(QSettings &settings)
     DataBits = static_cast<QSerialPort::DataBits>(settings.value("DataBits").toInt());
     Parity = static_cast<QSerialPort::Parity>(settings.value("Parity").toInt());
     FlowControl = static_cast<QSerialPort::FlowControl>(settings.value("FlowControl").toInt());
+    StopBits = static_cast<QSerialPort::StopBits>(settings.value("StopBits", QSerialPort::OneStop).toInt());
     settings.endGroup();
     return true;
 }
@@ -284,6 +286,7 @@ QString kgroundcontrol_settings::get_QString(void)
     text_out += "\nMAVLink Log Dir: " + (mavlink_logging_directory.isEmpty() ? log_manager::default_log_directory() : mavlink_logging_directory);
 
     text_out += "\nUI Font: " + font_family + ", " + QString::number(font_point_size) + "pt";
+    text_out += "\nVehicle Report History Limit: " + QString::number(vehicle_report_history_limit);
 
     return text_out;
 }
@@ -295,6 +298,7 @@ void kgroundcontrol_settings::save(QSettings &settings)
     settings.setValue("font_family", font_family);
     settings.setValue("font_point_size", font_point_size);
     settings.setValue("plot_buffer_duration_sec", plot_buffer_duration_sec);
+    settings.setValue("vehicle_report_history_limit", qBound(1, vehicle_report_history_limit, 10000));
     settings.setValue("check_updates_on_startup", check_updates_on_startup);
     settings.setValue("mavlink_logging_enabled", mavlink_logging_enabled);
     settings.setValue("mavlink_logging_directory", mavlink_logging_directory.trimmed());
@@ -304,6 +308,7 @@ void kgroundcontrol_settings::save(QSettings &settings)
 bool kgroundcontrol_settings::load(QSettings &settings)
 {
     settings.beginGroup("kgroundcontrol");
+    vehicle_report_history_limit = qBound(1, settings.value("vehicle_report_history_limit", vehicle_report_history_limit).toInt(), 10000);
     if (!(settings.contains("sysid") && settings.contains("compid")))
     {
         settings.endGroup();

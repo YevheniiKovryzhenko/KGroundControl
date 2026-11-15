@@ -37,74 +37,72 @@
 
 #include <QPushButton>
 #include <QKeyEvent>
-#include <QDebug>
-#include <QMetaEnum>
+#include <QCursor>
 
 KeyBindDialog::KeyBindDialog(QWidget *parent)
     : QDialog(parent)
     , ui(new Ui::KeyBindDialog)
 {
     ui->setupUi(this);
-    setWindowTitle("Bind Key");
+    setWindowTitle("Bind Input");
     setModal(true);
     connect(ui->buttonBox->button(QDialogButtonBox::Reset), &QAbstractButton::clicked, this, &KeyBindDialog::reset);
 
-    QApplication::instance()->installEventFilter(this);
-    //connect(ui->buttonBox->button(QDialogButtonBox::Cancel), &QAbstractButton::clicked, this, &KeyBindDialog::close); //this is already done by default
+    for (auto *button : findChildren<QPushButton *>()) {
+        button->setAutoDefault(false);
+        button->setDefault(false);
+    }
+    auto *inputs = ButtonInputs::instance();
+    if (!inputs->beginCapture(this)) {
+        QTimer::singleShot(0, this, &QDialog::reject);
+    }
+    connect(inputs, &ButtonInputs::pressed, this, [this](const ButtonInput &input) {
+        if (!isVisible() || selected_.valid()) return;
+        // Dialog controls must remain clickable without rebinding to the OK click.
+        if (input.kind == ButtonInput::Mouse && frameGeometry().contains(QCursor::pos())) return;
+        selected_ = input;
+        ui->txt_key->setText(input.label);
+        ui->buttonBox->button(QDialogButtonBox::Ok)->setVisible(true);
+    });
+    qApp->installEventFilter(this);
     ui->buttonBox->button(QDialogButtonBox::Reset)->click();
 }
 
 KeyBindDialog::~KeyBindDialog()
 {
+    ButtonInputs::instance()->endCapture(this);
     delete ui;    
 }
 
-QString KeyBindDialog::key_map(QKeyEvent* event)
+bool KeyBindDialog::eventFilter(QObject *object, QEvent *event)
 {
-    QString txt_;
-    // if (event->modifiers() &Qt::ShiftModifier) txt_ = "Shift";
-    // else if (event->modifiers() &Qt::AltModifier) txt_ = "Alt";
-    // else if (event->modifiers() &Qt::ControlModifier) txt_ = "Ctrl";
-    // else
-    {
-        QMetaEnum metaEnum = QMetaEnum::fromType<Qt::Key>();
-        txt_ = metaEnum.valueToKey(event->key());
-        txt_.erase(txt_.cbegin(),txt_.cbegin()+4);
+    // SDL/native input captures the key; prevent Qt dialog shortcuts consuming it.
+    if (isVisible() && ButtonInputs::instance()->globalKeyboardAvailable() &&
+        (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)) {
+        auto *widget = qobject_cast<QWidget *>(object);
+        if (widget && (widget == this || isAncestorOf(widget))) return true;
     }
-    return txt_;
-}
-
-void KeyBindDialog::keyPressEvent__(QKeyEvent* event)
-{
-    ui->txt_key->setText(key_map(event));
-    if (!field_is_valid)
-    {
-        field_is_valid = true;
-        ui->buttonBox->button(QDialogButtonBox::Ok)->setVisible(true);
-    }
-}
-
-bool KeyBindDialog::eventFilter(QObject *object, QEvent *event) {
-    if (event->type() == QEvent::KeyPress) {
-        QKeyEvent* key_event = static_cast<QKeyEvent*>(event);
-        if (!(key_event->modifiers() &Qt::Modifier::MODIFIER_MASK)) keyPressEvent__(key_event);
-        return true;
-    }
-    return false;
+    return QDialog::eventFilter(object, event);
 }
 
 void KeyBindDialog::accept(void)
 {
-    if (field_is_valid) emit pass_key_string(ui->txt_key->toPlainText());
+    if (!selected_.valid()) return;
+    emit inputSelected(selected_);
+    QDialog::accept();
+}
 
-    close();
+void KeyBindDialog::done(int result)
+{
+    ButtonInputs::instance()->endCapture(this);
+    QDialog::done(result);
 }
 
 void KeyBindDialog::reset(void)
 {
-    static const QString def_txt_key = "Press any key";
+    static const QString def_txt_key = "Press a key, mouse or controller button";
     ui->txt_key->setText(def_txt_key);
-    field_is_valid = false;
+    selected_ = {};
     ui->buttonBox->button(QDialogButtonBox::Ok)->setVisible(false);
 }
 
