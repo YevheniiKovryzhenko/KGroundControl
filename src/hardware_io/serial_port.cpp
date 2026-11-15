@@ -174,6 +174,7 @@ int Serial_Port::write_message(void* message)
 }
 int Serial_Port::write_to_port(QByteArray message)
 {
+    if (!property("active").toBool() || !Port || !Port->isOpen()) return -1;
 
     // Lock
     mutex->lock();
@@ -204,12 +205,21 @@ int Serial_Port::write_to_port(QByteArray message)
  */
 char Serial_Port::start(void)
 {
+    exiting = false;
+    bytearray.clear();
+    parser_message_ = {};
+    parser_status_ = {};
     // --------------------------------------------------------------------------
     //   SETUP PORT AND OPEN PORT
     // --------------------------------------------------------------------------
     if (!Port)
     {
         Port = new QSerialPort(this);
+        connect(Port, &QSerialPort::errorOccurred, this, [this](QSerialPort::SerialPortError error) {
+            if (property("active").toBool() && error != QSerialPort::NoError &&
+                error != QSerialPort::TimeoutError)
+                emit connection_failed(Port->errorString());
+        });
     }
 
     Port->setPortName(settings->uart_name);
@@ -221,7 +231,7 @@ char Serial_Port::start(void)
 
     if (!Port->open(QIODevice::ReadWrite))
     {
-        (new QErrorMessage)->showMessage(Port->errorString());
+        setProperty("lastError", Port->errorString());
         return -1;
     }
 
@@ -243,7 +253,7 @@ char Serial_Port::start(void)
 void Serial_Port::stop()
 {
     exiting = true;
-    if (Port->isOpen())
+    if (Port && Port->isOpen())
     {
         disconnect(Port, &QSerialPort::readyRead, this, &Serial_Port::read_port);
         Port->close();
@@ -277,7 +287,7 @@ int Serial_Port::_write_port(char *buf, unsigned len)
     mutex->lock();
 
     // Write packet via serial link
-    len = Port->write(buf, len);
+    len = property("active").toBool() && Port && Port->isOpen() ? Port->write(buf, len) : -1;
 
     // Unlock
     mutex->unlock();

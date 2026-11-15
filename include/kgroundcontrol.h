@@ -163,6 +163,9 @@ private slots:
     void onUpdateError(const QString &error);
 
 private:
+    quint64 editing_connection_id_ = 0;
+    void edit_connection();
+    void setup_connection_controls();
     Ui::KGroundControl *ui;
     QMutex *settings_mutex_ = nullptr;
     kgroundcontrol_settings settings;

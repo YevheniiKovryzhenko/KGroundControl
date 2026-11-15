@@ -48,6 +48,7 @@ port_read_thread::port_read_thread(QObject* parent, generic_thread_settings *new
 
 void port_read_thread::run()
 {
+    const quint64 generation = property("generation").toULongLong();
     while (!(QThread::currentThread()->isInterruptionRequested()))
     {
         // Keep processing messages as long as they are available
@@ -57,7 +58,7 @@ void port_read_thread::run()
             void* ptr = static_cast<mavlink_message_t*>(message);
             if (emit read_message(ptr, static_cast<int>(MAVLINK_COMM_0)))
             {
-                emit message_received(ptr, QDateTime::currentMSecsSinceEpoch());
+                emit message_received(ptr, QDateTime::currentMSecsSinceEpoch(), generation);
                 emit write_message(ptr);
                 message_processed = true; // Continue processing more messages
             } else {
@@ -115,6 +116,13 @@ connection_manager::connection_manager(QObject* parent)
     : QObject(parent)
 {
     mutex = new QMutex;
+    QSettings identities;
+    quint64 nextId = identities.value("connection_identity/next_id", 1).toULongLong();
+    identities.beginGroup("connection_manager");
+    for (const QString &name : identities.childGroups())
+        nextId = qMax(nextId, identities.value(name + "/connection_id").toULongLong() + 1);
+    identities.endGroup();
+    identities.setValue("connection_identity/next_id", nextId);
 
     // Start of System Thread Configuration //
     generic_thread_settings systhread_settings_;
@@ -160,7 +168,7 @@ bool connection_manager::load_saved_connections(QSettings &qsettings, mavlink_ma
                     serial_settings serial_settings_;
                     if (serial_settings_.load(qsettings))
                     {
-                        sucessfully_opened_port = add(port_name_, Serial, static_cast<void*>(&serial_settings_), sizeof(serial_settings_), &thread_settings_, mavlink_manager_);
+                        sucessfully_opened_port = add(qsettings.value("display_name", port_name_).toString(), Serial, static_cast<void*>(&serial_settings_), sizeof(serial_settings_), &thread_settings_, mavlink_manager_);
                     }
                     break;
                 }
@@ -169,23 +177,15 @@ bool connection_manager::load_saved_connections(QSettings &qsettings, mavlink_ma
                     udp_settings udp_settings_;
                     if (udp_settings_.load(qsettings))
                     {
-                        sucessfully_opened_port = add(port_name_, UDP, static_cast<void*>(&udp_settings_), sizeof(udp_settings_), &thread_settings_, mavlink_manager_);
+                        sucessfully_opened_port = add(qsettings.value("display_name", port_name_).toString(), UDP, static_cast<void*>(&udp_settings_), sizeof(udp_settings_), &thread_settings_, mavlink_manager_);
                     }
                     break;
                 }
                 }
 
-                if (!sucessfully_opened_port)
-                {
-                    qsettings.remove("");
-                    qsettings.endGroup();
-                    qsettings.remove(port_name_);
-                }
-                else
-                {
-                    qsettings.endGroup();
-                    // emit port_added(port_name_);
-                    loaded_port_names.push_back(port_name_);
+                qsettings.endGroup();
+                if (sucessfully_opened_port) {
+                    loaded_port_names.push_back(qsettings.value(port_name_ + "/display_name", port_name_).toString());
                     anything_loaded = true;
                 }
             } else {
@@ -199,28 +199,28 @@ bool connection_manager::load_saved_connections(QSettings &qsettings, mavlink_ma
     return anything_loaded;
 }
 
-bool connection_manager::load_routing(QSettings &qsettings)
+bool connection_manager::load_routing(QSettings &settings)
 {
-    bool anything_loaded = false;
-    if (n_connections > 0)
-    {
-        qsettings.beginGroup("connection_manager");
-
-        foreach (QString src_port_name_, port_names)
-        {
-            qsettings.beginGroup(src_port_name_);
-            qsettings.beginGroup("routing_targets");
-            QVector<QString> target_port_names = qsettings.allKeys().toVector();
-            if (target_port_names.size() > 0) anything_loaded = update_routing(src_port_name_, target_port_names);
-            target_port_names.clear();
-
-            qsettings.endGroup();
-            qsettings.endGroup();
+    bool loaded = false;
+    settings.beginGroup("connection_manager");
+    for (const QString &source : port_names) {
+        settings.beginGroup(source);
+        QVector<QString> targets;
+        if (settings.contains("routing_ids")) {
+            for (const QString &id : settings.value("routing_ids").toStringList()) {
+                const QString name = port_name(id.toULongLong());
+                if (!name.isEmpty()) targets.append(name);
+            }
+        } else {
+            settings.beginGroup("routing_targets");
+            targets = settings.childKeys().toVector();
+            settings.endGroup();
         }
-
-        qsettings.endGroup();
+        settings.endGroup();
+        if (!targets.isEmpty()) loaded = update_routing(source, targets) || loaded;
     }
-    return anything_loaded;
+    settings.endGroup();
+    return loaded;
 }
 
 unsigned int connection_manager::get_n()
@@ -262,7 +262,7 @@ bool connection_manager::add(QString new_port_name, \
                              mavlink_manager* mavlink_manager_)
 {    
     if (new_port_name.trimmed().isEmpty() || new_port_name.contains('/') ||
-        new_port_name.contains('\\') || get_names().contains(new_port_name)) return false;
+        new_port_name.contains('\\') || port_id(new_port_name) != 0) return false;
     this->mavlink_manager_ = mavlink_manager_;
     Generic_Port* port_ = nullptr;
     port_read_thread* new_port_thread;
@@ -286,60 +286,57 @@ bool connection_manager::add(QString new_port_name, \
     }
 
     if (!port_) return false;
+    QSettings identitySettings;
+    quint64 id = identitySettings.value("connection_manager/" + new_port_name + "/connection_id").toULongLong();
+    if (!id || id_ports_.contains(id)) {
+        id = identitySettings.value("connection_identity/next_id", 1).toULongLong();
+        while (!id || id_ports_.contains(id)) ++id;
+        identitySettings.setValue("connection_identity/next_id", id + 1);
+    }
+    port_->setProperty("connectionId", id);
     port_->set_logical_name(new_port_name);
-    port_->setProperty("active", true);
+    port_->setProperty("active", false);
+    connect(port_, &Generic_Port::connection_failed, this, [this, id, port = QPointer<Generic_Port>(port_)](const QString &error) {
+        if (!port || !port->property("active").toBool()) return;
+        port->setProperty("lastError", error);
+        set_enabled(port_name(id), false);
+    }, Qt::QueuedConnection);
 
 
-    if (port_->start() == 0)
-    {
-        new_port_thread = new port_read_thread(this, thread_settings_);
-        port_->setParent(new_port_thread);
-
-        connect(new_port_thread, &port_read_thread::read_message, port_, &Generic_Port::read_message, Qt::DirectConnection);
-        connect(new_port_thread, &port_read_thread::message_received, mavlink_manager_,
-                [manager = mavlink_manager_, port = QPointer<Generic_Port>(port_), new_port_name](void *message, qint64 timestamp) {
-            if (port && port->property("active").toBool())
-                manager->update_from_source(new_port_name, message, timestamp);
-            else delete static_cast<mavlink_message_t *>(message);
-        }, Qt::QueuedConnection);
-
-        new_port_thread->start(thread_settings_->priority);
-        QThread::sleep(std::chrono::nanoseconds{static_cast<uint64_t>(1.0E9*0.1)});
-        if (!new_port_thread->isRunning())
-        {
-            (new QErrorMessage)->showMessage("Error: port processing thread is not responding\n");
-            new_port_thread->terminate();
-            new_port_thread->wait();
-            port_->stop();
-            delete new_port_thread;
-            return false;
-        }
-    }
-    else
-    {
-        delete port_;
-        return false;
-    }
+    new_port_thread = new port_read_thread(this, thread_settings_);
+    port_->setParent(new_port_thread);
+    connect(new_port_thread, &port_read_thread::read_message, port_, &Generic_Port::read_message, Qt::DirectConnection);
+    connect(new_port_thread, &port_read_thread::message_received, mavlink_manager_,
+            [manager = mavlink_manager_, port = QPointer<Generic_Port>(port_), id](void *message, qint64 timestamp, quint64 generation) {
+        if (port && port->property("active").toBool() && port->property("generation").toULongLong() == generation)
+            manager->update_from_source(id, message, timestamp);
+        else delete static_cast<mavlink_message_t *>(message);
+    }, Qt::QueuedConnection);
 
     mutex->lock();
+    name_ids_.insert(name_key(new_port_name), id);
+    id_ports_.insert(id, port_);
     port_names.append(new_port_name);
     Ports.append(port_);
     PortThreads.append(new_port_thread);
-    routing_table.append(QVector<QString>());
+    routing_table.append(QVector<quint64>());
     heartbeat_emited.append(emit_heartbeat_);
     n_connections++;
     mutex->unlock();
 
-    if (emit_heartbeat_) connect(systhread_, &system_status_thread::send_heartbeat_bytes, port_, &Generic_Port::write_to_port);
+
 
     QSettings qsettings;
     qsettings.beginGroup("connection_manager");
     qsettings.beginGroup(new_port_name);
+    const bool enabled = qsettings.value("enabled", true).toBool();
+    qsettings.setValue("connection_id", id);
+    qsettings.setValue("display_name", new_port_name);
     port_->save_settings(qsettings);
     new_port_thread->save_settings(qsettings);
     qsettings.endGroup();
     qsettings.endGroup();
-    emit port_names_updated(port_names);
+    set_enabled(new_port_name, enabled);
     if (emit_heartbeat_) emit heartbeat_swiched(true);
     return true;
 }
@@ -360,6 +357,13 @@ bool connection_manager::remove(QString port_name_, bool remove_settings)
             //tell thread it has to quit:
             PortThreads[i]->requestInterruption();
 
+            if (heartbeat_emited[i]) disconnect(systhread_, &system_status_thread::send_heartbeat_bytes, Ports[i], &Generic_Port::write_to_port);
+            disconnect(PortThreads[i], &port_read_thread::read_message, Ports[i], &Generic_Port::read_message);
+
+            //update routing table:
+            remove_routing(port_name_, remove_settings);
+            routing_table.remove(i); //remove current column
+
             if (remove_settings)
             {
                 // clear settings:
@@ -372,17 +376,11 @@ bool connection_manager::remove(QString port_name_, bool remove_settings)
                 qsettings.endGroup();
             }
 
-            if (heartbeat_emited[i]) disconnect(systhread_, &system_status_thread::send_heartbeat_bytes, Ports[i], &Generic_Port::write_to_port);
-            disconnect(PortThreads[i], &port_read_thread::read_message, Ports[i], &Generic_Port::read_message);
-
-            //update routing table:
-            remove_routing(port_name_, remove_settings);
-            routing_table.remove(i); //remove current column
 
             //check the status of the thread:
             for (int ii = 0; ii < 300; ii++)
             {
-                if (!PortThreads[i]->isRunning() && PortThreads[i]->isFinished())
+                if (!PortThreads[i]->isRunning())
                 {
                     break;
                 }
@@ -398,6 +396,9 @@ bool connection_manager::remove(QString port_name_, bool remove_settings)
             PortThreads[i]->wait();
             delete PortThreads[i]; // also deletes its port and disconnects all wiring
 
+            const quint64 removedId = port_id(port_name_);
+            name_ids_.remove(name_key(port_name_));
+            id_ports_.remove(removedId);
             port_names.remove(i);
             Ports.remove(i);
             heartbeat_emited.remove(i);
@@ -406,7 +407,7 @@ bool connection_manager::remove(QString port_name_, bool remove_settings)
             n_connections--;
 
             mutex->unlock();
-            if (mavlink_manager_) mavlink_manager_->remove_source(port_name_);
+            if (mavlink_manager_) mavlink_manager_->remove_source(removedId);
             emit port_names_updated(port_names);
             return true;
         }
@@ -430,7 +431,7 @@ bool connection_manager::switch_emit_heartbeat(QString port_name_, bool on_off_v
                 Ports[i]->load_settings(qsettings);
 
 
-                if (on_off_val) connect(systhread_, &system_status_thread::send_heartbeat_bytes, Ports[i], &Generic_Port::write_to_port);
+                if (on_off_val && Ports[i]->property("active").toBool()) connect(systhread_, &system_status_thread::send_heartbeat_bytes, Ports[i], &Generic_Port::write_to_port);
                 else disconnect(systhread_, &system_status_thread::send_heartbeat_bytes, Ports[i], &Generic_Port::write_to_port);
                 heartbeat_emited[i] = on_off_val;
 
@@ -460,12 +461,6 @@ bool connection_manager::is_heartbeat_emited(QString port_name_)
     int index = port_names.indexOf(port_name_);
     if (index > -1)
     {
-        QSettings qsettings;
-        qsettings.beginGroup("connection_manager");
-        qsettings.beginGroup(port_name_);
-        Ports[index]->load_settings(qsettings);
-        qsettings.endGroup();
-        qsettings.endGroup();
         bool out = heartbeat_emited[index];
         mutex->unlock();
         return out;
@@ -582,13 +577,6 @@ QString connection_manager::get_port_settings_QString(QString port_name_)
     int index = port_names.indexOf(port_name_);
     if (index > -1)
     {
-        QSettings qsettings;
-        qsettings.beginGroup("connection_manager");
-        qsettings.beginGroup(port_name_);
-        Ports[index]->load_settings(qsettings);
-        PortThreads[index]->load_settings(qsettings);
-        qsettings.endGroup();
-        qsettings.endGroup();
         connect(this, &connection_manager::port_settings_QString_request, Ports[index], &Generic_Port::get_settings_QString, static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
         connect(this, &connection_manager::port_read_thread_settings_QString_request, PortThreads[index], &port_read_thread::get_settings_QString, static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
         out = "Port Settings:\n";
@@ -600,9 +588,9 @@ QString connection_manager::get_port_settings_QString(QString port_name_)
         out += "\nRelay Targets:";
         if (routing_table[index].size() > 0)
         {
-            foreach(QString target, routing_table[index])
+            foreach(quint64 target, routing_table[index])
             {
-                out += " " + target;
+                out += " " + port_name(target);
             }
         }
         else out += " NONE";
@@ -614,153 +602,78 @@ QString connection_manager::get_port_settings_QString(QString port_name_)
     return out;
 }
 
-bool connection_manager::get_routing(QString src_port_name_, QVector<QString> &routing_port_names)
+void connection_manager::save_routing(int index)
 {
-    routing_port_names.clear();
-    mutex->lock();
-    for (int i = 0; i < n_connections; i++)
-    {
-        if (port_names[i] == src_port_name_)
-        {
-            routing_port_names = routing_table[i];
-            mutex->unlock();
-            return true;
-        }
-    }
-    mutex->unlock();
-    return false;
+    QStringList targets;
+    for (quint64 id : routing_table[index]) targets.append(QString::number(id));
+    QSettings settings;
+    settings.setValue("connection_manager/" + port_names[index] + "/routing_ids", targets);
+    settings.remove("connection_manager/" + port_names[index] + "/routing_targets");
 }
 
-bool connection_manager::add_routing(QString src_port_name_, QString target_port_name_)
+bool connection_manager::get_routing(QString name, QVector<QString> &targets)
 {
-    if (src_port_name_ == target_port_name_) return false;
-    const int sourceIndex = port_names.indexOf(src_port_name_);
-    if (sourceIndex < 0 || !port_names.contains(target_port_name_)) return false;
-    if (routing_table[sourceIndex].contains(target_port_name_)) return true;
-    for (int i = 0; i < n_connections; i++)
-    {
-        if (port_names[i] == src_port_name_)
-        {
-            for (int ii = 0; ii < n_connections; ii++)
-            {
-                if (port_names[ii] == target_port_name_)
-                {
-                    connect(Ports[i], &Generic_Port::ready_to_forward_new_data, Ports[ii], &Generic_Port::write_to_port, Qt::DirectConnection);
-                    routing_table[i].append(target_port_name_);
-
-                    QSettings qsettings;
-                    qsettings.beginGroup("connection_manager");
-                    qsettings.beginGroup(src_port_name_);
-                    qsettings.beginGroup("routing_targets");
-                    qsettings.setValue(target_port_name_, false);
-                    qsettings.endGroup();
-                    qsettings.endGroup();
-                    qsettings.endGroup();
-                    return true;
-                }
-            }
-            return false;
-        }
+    QMutexLocker locker(mutex);
+    targets.clear();
+    const int index = port_names.indexOf(name);
+    if (index < 0) return false;
+    for (quint64 id : routing_table[index]) {
+        const QString target = port_name(id);
+        if (!target.isEmpty()) targets.append(target);
     }
-    return false;
-}
-bool connection_manager::remove_routing(QString src_port_name_, QString target_port_name_, bool clear_settings)
-{
-    for (int i = 0; i < n_connections; i++)
-    {
-        if (port_names[i] == src_port_name_)
-        {
-            for (int ii = 0; ii < n_connections; ii++)
-            {
-                if (port_names[ii] == target_port_name_)
-                {
-                    // disconnect(PortThreads[i], &port_read_thread::write_message, Ports[ii], &Generic_Port::write_message);
-                    disconnect(Ports[i], &Generic_Port::ready_to_forward_new_data, Ports[ii], &Generic_Port::write_to_port);
-                    for (int j = 0; j < routing_table[i].size(); j++)
-                    {
-                        if (routing_table[i][j] == target_port_name_)
-                        {
-                            routing_table[i].remove(j);
-                            if (clear_settings)
-                            {
-                                QSettings qsettings;
-                                qsettings.beginGroup("connection_manager");
-                                qsettings.beginGroup(src_port_name_);
-                                qsettings.beginGroup("routing_targets");
-                                qsettings.remove(target_port_name_);
-                                qsettings.endGroup();
-                                qsettings.endGroup();
-                                qsettings.endGroup();
-                            }
-                            break;
-                        }
-                    }
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-    return false;
-}
-void connection_manager::remove_routing(QString target_port_name_, bool clear_settings)
-{
-    for (int i = 0; i < n_connections; i++)
-    {
-        if (port_names[i] == target_port_name_) //this is our port we want to remove entirely
-        {
-            while (routing_table[i].size() > 0) remove_routing(target_port_name_, routing_table[i][0], clear_settings); //remove all connections from this port
-        }
-        else //this is some other port
-        {
-            remove_routing(port_names[i], target_port_name_, clear_settings); //search and remove our port if present
-        }
-
-    }
-    return;
+    return true;
 }
 
-bool connection_manager::update_routing(QString src_port_name_, QVector<QString> &routing_port_names)
+bool connection_manager::add_routing(QString source, QString target)
 {
-    mutex->lock();
-    for (int i = 0; i < n_connections; i++)
-    {
-        if (port_names[i] == src_port_name_)
-        {
-            bool is_a_match_ = false;
-
-            //first, let's scan to add any new connections:
-            foreach(QString new_target, routing_port_names)
-            {
-                //check if already connected:
-                foreach(QString old_target, routing_table[i])
-                {
-                    is_a_match_ = old_target == new_target;
-                    if (is_a_match_) break;
-                }
-                if (!is_a_match_) add_routing(src_port_name_, new_target);//new connection, add it now!
-                is_a_match_ = false;//we will start again for a new target
-            }
-
-            //now, let's check if some connections must be removed:
-            foreach(QString old_target, routing_table[i])
-            {
-                foreach(QString new_target, routing_port_names)
-                {
-                    is_a_match_ = old_target == new_target;
-                    if (is_a_match_) break;
-                }
-                if (!is_a_match_) remove_routing(src_port_name_, old_target, true);//disabled connection, remove it now!
-                is_a_match_ = false;//we will start again for a new target
-            }
-            // routing_table[i].clear();
-            // routing_table[i] = routing_port_names;
-            mutex->unlock();
-            return true;
-        }
+    const int index = port_names.indexOf(source);
+    Generic_Port *destination = id_ports_.value(port_id(target));
+    if (index < 0 || !destination || source == target) return false;
+    const quint64 id = port_id(target);
+    if (!routing_table[index].contains(id)) {
+        connect(Ports[index], &Generic_Port::ready_to_forward_new_data,
+                destination, &Generic_Port::write_to_port, Qt::UniqueConnection);
+        routing_table[index].append(id);
     }
-    mutex->unlock();
-    return false;
+    return true;
+}
+
+bool connection_manager::remove_routing(QString source, QString target, bool clearSettings)
+{
+    const int index = port_names.indexOf(source);
+    Generic_Port *destination = id_ports_.value(port_id(target));
+    if (index < 0 || !destination) return false;
+    disconnect(Ports[index], &Generic_Port::ready_to_forward_new_data, destination, &Generic_Port::write_to_port);
+    routing_table[index].removeAll(port_id(target));
+    if (clearSettings) save_routing(index);
+    return true;
+}
+
+void connection_manager::remove_routing(QString target, bool clearSettings)
+{
+    for (int index = 0; index < port_names.size(); ++index) {
+        if (port_names[index] == target) {
+            const auto targets = routing_table[index];
+            for (quint64 id : targets) remove_routing(target, port_name(id), clearSettings);
+        } else remove_routing(port_names[index], target, clearSettings);
+    }
+}
+
+bool connection_manager::update_routing(QString source, QVector<QString> &targets)
+{
+    const quint64 id = port_id(source);
+    {
+        QMutexLocker locker(mutex);
+        const int index = port_names.indexOf(source);
+        if (index < 0) return false;
+        const auto previous = routing_table[index];
+        for (quint64 target : previous)
+            if (!targets.contains(port_name(target))) remove_routing(source, port_name(target), false);
+        for (const QString &target : targets) add_routing(source, target);
+        save_routing(index);
+    }
+    emit connection_info_updated(id);
+    return true;
 }
 
 void connection_manager::update_kgroundcontrol_settings(kgroundcontrol_settings* kground_control_settings_in_)
@@ -783,25 +696,143 @@ bool connection_manager::get_ports(QVector<QString> &port_names_out, QVector<Gen
     mutex->unlock();
     return false;
 }
-bool connection_manager::get_port(QString port_name, Generic_Port** port)
+bool connection_manager::get_port(QString name, Generic_Port **port)
 {
     if (!port) return false;
-    *port = nullptr;
-    mutex->lock();
-    if (n_connections > 0)
-    {
-        int index = port_names.indexOf(port_name);
-        if (index < 0)
-        {
-            mutex->unlock();
-            return false;
-        }
-
-        (*port) = Ports[index];
-        mutex->unlock();
-        return true;
-    }
-    mutex->unlock();
-    return false;
+    QMutexLocker locker(mutex);
+    *port = id_ports_.value(name_ids_.value(name_key(name)), nullptr);
+    return *port != nullptr;
 }
 
+bool connection_manager::get_port_by_id(quint64 id, Generic_Port **port)
+{
+    if (!port) return false;
+    QMutexLocker locker(mutex);
+    *port = id_ports_.value(id, nullptr);
+    return *port != nullptr;
+}
+
+quint64 connection_manager::port_id(const QString &name) const
+{
+    return name_ids_.value(name_key(name), 0);
+}
+
+QString connection_manager::port_name(quint64 id) const
+{
+    const auto *port = id_ports_.value(id, nullptr);
+    return port ? port->logical_name() : QString();
+}
+
+bool connection_manager::rename(quint64 id, const QString &requestedName)
+{
+    const QString name = requestedName.trimmed();
+    const QString oldName = port_name(id);
+    if (oldName.isEmpty() || name.isEmpty() || name.contains('/') || name.contains('\\') ||
+        (port_id(name) && port_id(name) != id)) return false;
+    if (name == oldName) return true;
+
+    QSettings settings;
+    QVariantMap values;
+    settings.beginGroup("connection_manager/" + oldName);
+    for (const QString &key : settings.allKeys()) values.insert(key, settings.value(key));
+    settings.endGroup();
+    settings.beginGroup("connection_manager/" + name);
+    for (auto it = values.cbegin(); it != values.cend(); ++it) settings.setValue(it.key(), it.value());
+    settings.setValue("display_name", name);
+    settings.endGroup();
+    settings.sync();
+    if (settings.status() != QSettings::NoError) return false;
+#ifdef Q_OS_WIN
+    if (oldName.compare(name, Qt::CaseInsensitive) != 0)
+#endif
+        settings.remove("connection_manager/" + oldName);
+
+    // Migrate existing named selections while numeric routing and source identities remain stable.
+    for (const QString &key : settings.allKeys()) {
+        if (key.endsWith("/Port_Name") && settings.value(key).toString() == oldName)
+            settings.setValue(key, name);
+    }
+    QMutexLocker locker(mutex);
+    const int index = port_names.indexOf(oldName);
+    port_names[index] = name;
+    name_ids_.remove(name_key(oldName));
+    name_ids_.insert(name_key(name), id);
+    id_ports_[id]->set_logical_name(name);
+    for (int i = 0; i < port_names.size(); ++i) save_routing(i);
+    locker.unlock();
+    emit port_renamed(id, oldName, name);
+    emit port_names_updated(port_names);
+    emit connection_info_updated(id);
+    return true;
+}
+
+bool connection_manager::is_enabled(const QString &name) const
+{
+    const int index = port_names.indexOf(name);
+    return index >= 0 && Ports[index]->property("active").toBool();
+}
+
+bool connection_manager::set_enabled(const QString &name, bool enabled)
+{
+    const int index = port_names.indexOf(name);
+    if (index < 0) return false;
+    auto *port = Ports[index];
+    auto *thread = PortThreads[index];
+    port->setProperty("active", false);
+    const quint64 generation = port->property("generation").toULongLong() + 1;
+    port->setProperty("generation", generation);
+    disconnect(systhread_, &system_status_thread::send_heartbeat_bytes, port, &Generic_Port::write_to_port);
+    thread->requestInterruption();
+    thread->wait();
+    port->stop();
+    if (mavlink_manager_) mavlink_manager_->remove_source(port_id(name));
+    if (enabled) {
+        port->setProperty("lastError", QString());
+        enabled = port->start() == 0;
+        port->setProperty("active", enabled);
+        if (!enabled) port->stop();
+        if (enabled) {
+            QSettings saved;
+            saved.beginGroup("connection_manager");
+            saved.beginGroup(name);
+            generic_thread_settings threadSettings;
+            threadSettings.load(saved);
+            thread->setProperty("generation", generation);
+            thread->start(threadSettings.priority);
+            if (heartbeat_emited[index])
+                connect(systhread_, &system_status_thread::send_heartbeat_bytes, port, &Generic_Port::write_to_port);
+        }
+    }
+    QSettings settings;
+    settings.setValue("connection_manager/" + name + "/enabled", enabled);
+    emit port_names_updated(port_names);
+    return enabled;
+}
+
+bool connection_manager::edit(const QString &name, connection_type type, void *settings,
+                              generic_thread_settings *threadSettings)
+{
+    const int index = port_names.indexOf(name);
+    if (index < 0 || Ports[index]->get_type() != type) return false;
+    const QString requested = type == Serial
+        ? static_cast<serial_settings *>(settings)->get_QString()
+        : static_cast<udp_settings *>(settings)->get_QString();
+    if (requested == Ports[index]->get_settings_QString() &&
+        threadSettings->get_QString() == PortThreads[index]->get_settings_QString()) return true;
+    const bool enabled = is_enabled(name);
+    set_enabled(name, false);
+    QSettings saved;
+    saved.beginGroup("connection_manager");
+    saved.beginGroup(name);
+    if (type == Serial) static_cast<serial_settings *>(settings)->save(saved);
+    else static_cast<udp_settings *>(settings)->save(saved);
+    threadSettings->save(saved);
+    Ports[index]->load_settings(saved);
+    Ports[index]->setProperty("lastError", QString());
+    PortThreads[index]->update_settings(threadSettings);
+    heartbeat_emited[index] = Ports[index]->is_heartbeat_emited();
+    saved.endGroup();
+    saved.endGroup();
+    set_enabled(name, enabled);
+    return true;
+}

@@ -54,9 +54,20 @@
 #include <QStandardPaths>
 #include <QTime>
 #include <QTimer>
+#include <QLineEdit>
+#include <QLabel>
+#include <QHBoxLayout>
+#include <QStyle>
+#include <QBrush>
+#include <QProcess>
+#include <QRegularExpression>
 #include <QTextEdit>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QStyle>
+#include <QBrush>
+#include <QProcess>
+#include <QRegularExpression>
 #include <QGridLayout>
 #include <QCheckBox>
 #include <QLineEdit>
@@ -106,6 +117,33 @@ KGroundControl::KGroundControl(QWidget *parent)
     mavlink_manager_ = new mavlink_manager(this);
     connect(mavlink_manager_, &mavlink_manager::get_kgroundcontrol_settings, this, &KGroundControl::get_settings);
     connection_manager_ = new connection_manager(this);
+    setup_connection_controls();
+    connect(connection_manager_, &connection_manager::connection_info_updated, this,
+            [this](quint64) { update_port_status_txt(); });
+    connect(connection_manager_, &connection_manager::port_renamed, this,
+            [this](quint64 id, const QString &oldName, const QString &newName) {
+        {
+            const QSignalBlocker blocker(ui->list_connections);
+            for (int index = 0; index < ui->list_connections->count(); ++index) {
+                auto *item = ui->list_connections->item(index);
+                if (item->data(Qt::UserRole).toULongLong() == id) item->setText(newName);
+            }
+        }
+        for (QWidget *window : QApplication::topLevelWidgets()) {
+            for (auto *box : window->findChildren<QComboBox *>()) {
+                if (!box->objectName().contains("port", Qt::CaseInsensitive)) continue;
+                const QSignalBlocker blocker(box);
+                for (int index = 0; index < box->count(); ++index) {
+                    if (box->itemText(index) == oldName) {
+                        box->setItemText(index, newName);
+                        box->setItemData(index, newName);
+                    }
+                }
+                if (box->property("selectedSource").toString() == oldName)
+                    box->setProperty("selectedSource", newName);
+            }
+        }
+    });
 
     // Create the QJoysticks singleton on the MAIN thread so that:
     //  • SDL_Init is called from the UI thread (required on some platforms)
@@ -148,8 +186,10 @@ KGroundControl::KGroundControl(QWidget *parent)
                         if (!ports.contains(ui->list_connections->item(i)->text()))
                             delete ui->list_connections->takeItem(i);
                     for (const auto &port : ports)
-                        if (ui->list_connections->findItems(port, Qt::MatchExactly).isEmpty())
-                            ui->list_connections->addItem(port);
+                        if (ui->list_connections->findItems(port, Qt::MatchExactly).isEmpty()) {
+                            auto *item = new QListWidgetItem(port, ui->list_connections);
+                            item->setData(Qt::UserRole, connection_manager_->port_id(port));
+                        }
                 }
                 on_list_connections_itemSelectionChanged();
                 if (remote_control_manager_)
@@ -246,6 +286,10 @@ KGroundControl::KGroundControl(QWidget *parent)
             connect(this, &KGroundControl::about2close, mocap_manager_, &mocap_manager::close);
             connect(this, &KGroundControl::close_mocap, mocap_manager_, &mocap_manager::close);
 
+            connect(connection_manager_, &connection_manager::port_renamed, mocap_manager_,
+                    [manager = mocap_manager_](quint64, const QString &oldName, const QString &newName) {
+                        manager->rename_port(oldName, newName);
+                    });
             connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_, &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
             connect(mocap_manager_, &mocap_manager::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
             connect(mocap_manager_, &mocap_manager::get_port_pointer, connection_manager_, &connection_manager::get_port, Qt::DirectConnection);
@@ -592,9 +636,35 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
     thread_settings_.update_rate_hz = ui->txt_read_rate->text().toUInt();
     default_ui_config::Priority::key2value(ui->cmbx_priority->currentText(),thread_settings_.priority);
 
+    if (ui->btn_c2t_udp->isChecked()) {
+        QHostAddress remote, local;
+        bool remoteOk = false, localOk = false;
+        const uint remotePort = ui->txt_host_port->text().toUInt(&remoteOk);
+        const uint localPort = ui->txt_local_port->text().toUInt(&localOk);
+        if (!remote.setAddress(ui->cmbx_host_address->currentText()) ||
+            remote.protocol() != QAbstractSocket::IPv4Protocol ||
+            !local.setAddress(ui->cmbx_local_address->currentText()) ||
+            local.protocol() != QAbstractSocket::IPv4Protocol ||
+            !remoteOk || !localOk || remotePort < 1 || remotePort > 65535 ||
+            localPort < 1 || localPort > 65535) {
+            QMessageBox::warning(this, "UDP settings", "Enter valid IPv4 addresses and ports between 1 and 65535.");
+            return;
+        }
+    }
     connection_type type_;
-    QString new_port_name = ui->txt_port_name->text();
-    emit check_if_port_name_is_unique(new_port_name);
+    const QString editingName = connection_manager_->port_name(editing_connection_id_);
+    QString new_port_name = ui->txt_port_name->text().trimmed();
+    if (new_port_name.isEmpty() || new_port_name.contains('/') || new_port_name.contains('\\') ||
+        (connection_manager_->port_id(new_port_name) && connection_manager_->port_id(new_port_name) != editing_connection_id_)) {
+        QMessageBox::warning(this, "Connection", "Enter a unique connection name without slashes.");
+        return;
+    }
+    bool rateOk = false;
+    const int rate = ui->txt_read_rate->text().toInt(&rateOk);
+    if (!rateOk || rate < 1 || rate > 10000) {
+        QMessageBox::warning(this, "Connection", "Read rate must be between 1 and 10000 Hz.");
+        return;
+    }
 
     if (ui->btn_c2t_serial->isChecked() == 0) type_ = UDP;
     else type_ = Serial;
@@ -629,17 +699,10 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
         else if (StopBits.compare("One and Half Stop") == 0) serial_settings_.StopBits = QSerialPort::StopBits::OneAndHalfStop;
         else serial_settings_.StopBits = QSerialPort::StopBits::OneStop;
 
-        if (emit add_port(new_port_name, Serial, static_cast<void*>(&serial_settings_), sizeof(serial_settings_), &thread_settings_, mavlink_manager_))
-        {
-            QMessageBox msgBox;
-            msgBox.setText("Successfully Opened Serial Port!");
-            msgBox.setDetailedText(serial_settings_.get_QString() + thread_settings_.get_QString());
-            msgBox.exec();
-        }
-        else return;
-
-        // serial_settings_.printf(); //debug
-        // thread_settings_.printf(); //debug
+        if (editing_connection_id_ != 0) {
+            serial_settings_.emit_heartbeat = connection_manager_->is_heartbeat_emited(editingName);
+            if (!connection_manager_->edit(editingName, Serial, &serial_settings_, &thread_settings_)) return;
+        } else if (!connection_manager_->add(new_port_name, Serial, &serial_settings_, sizeof(serial_settings_), &thread_settings_, mavlink_manager_)) return;
         break;
     }
 
@@ -655,22 +718,21 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
         udp_settings_.local_address = ip_address(pieces.value(0).toInt(), pieces.value(1).toInt(), pieces.value(2).toInt(), pieces.value(3).toInt());
         udp_settings_.local_port = ui->txt_local_port->text().toUInt();
 
-        if (emit add_port(new_port_name, UDP, static_cast<void*>(&udp_settings_), sizeof(udp_settings_), &thread_settings_, mavlink_manager_))
-        {
-            QMessageBox msgBox;
-            msgBox.setText("Successfully Started UDP Communication!");
-            msgBox.setDetailedText(udp_settings_.get_QString() + thread_settings_.get_QString());
-            msgBox.exec();
-        }
-        else return;
-
-        // udp_settings_.printf(); //debug
+        if (editing_connection_id_ != 0) {
+            udp_settings_.emit_heartbeat = connection_manager_->is_heartbeat_emited(editingName);
+            if (!connection_manager_->edit(editingName, UDP, &udp_settings_, &thread_settings_)) return;
+        } else if (!connection_manager_->add(new_port_name, UDP, &udp_settings_, sizeof(udp_settings_), &thread_settings_, mavlink_manager_)) return;
         break;
     }
     }
 
+    if (editing_connection_id_ && !connection_manager_->rename(editing_connection_id_, new_port_name)) {
+        QMessageBox::warning(this, "Connection", "Could not save the connection name.");
+        return;
+    }
     ui->stackedWidget_main->setCurrentIndex(1);
-    // emit port_added(new_port_name);
+    const auto matches = ui->list_connections->findItems(new_port_name, Qt::MatchExactly);
+    if (!matches.isEmpty()) ui->list_connections->setCurrentItem(matches.first());
 }
 
 
@@ -699,15 +761,18 @@ void KGroundControl::on_btn_c2t_udp_toggled(bool checked)
 
 void KGroundControl::on_btn_uart_update_clicked()
 {
+    const QString current = ui->cmbx_uart->currentText();
     ui->cmbx_uart->clear();
     foreach (const QSerialPortInfo &info, QSerialPortInfo::availablePorts())
     {
         ui->cmbx_uart->addItem(info.portName());
     }
+    if (!current.isEmpty()) ui->cmbx_uart->setCurrentText(current);
 }
 
 void KGroundControl::on_btn_host_update_clicked()
 {
+    const QString current = ui->cmbx_host_address->currentText();
     ui->cmbx_host_address->clear();
     const QHostAddress &localhost = QHostAddress(QHostAddress::LocalHost);
     // for (int i = 0; i < ui->list_connections->count(); i++) qDebug() << (emit get_port_settings_QString(ui->list_connections->item(i)->text()));
@@ -720,11 +785,13 @@ void KGroundControl::on_btn_host_update_clicked()
             ui->cmbx_host_address->addItem(address.toString());
         }
     }
-    ui->cmbx_host_address->setCurrentIndex(0);
+
+    if (!current.isEmpty()) ui->cmbx_host_address->setCurrentText(current);
 }
 
 void KGroundControl::on_btn_local_update_clicked()
 {
+    const QString current = ui->cmbx_local_address->currentText();
     ui->cmbx_local_address->clear();
     const QHostAddress &localhost = QHostAddress(QHostAddress::Any);
     ui->cmbx_local_address->addItem(localhost.toString());
@@ -735,7 +802,8 @@ void KGroundControl::on_btn_local_update_clicked()
             ui->cmbx_local_address->addItem(address.toString());
         }
     }
-    ui->cmbx_local_address->setCurrentIndex(0);
+
+    if (!current.isEmpty()) ui->cmbx_local_address->setCurrentText(current);
 }
 
 
@@ -751,6 +819,15 @@ void KGroundControl::on_btn_add_comm_clicked()
     on_btn_local_update_clicked();
     on_btn_uart_update_clicked();
     ui->stackedWidget_main->setCurrentIndex(2);
+    editing_connection_id_ = 0;
+    if (auto *hint = findChild<QLabel *>("udpPresetHint"))
+        hint->setText("Remote is where KGC sends data. Listen is where KGC receives data. An enabled UDP socket does not confirm that the peer is reachable.");
+    for (auto *button : findChildren<QPushButton *>())
+        if (button->property("udpPreset").toBool()) button->setEnabled(true);
+    ui->txt_port_name->setEnabled(true);
+    ui->btn_c2t_serial->setEnabled(true);
+    ui->btn_c2t_udp->setEnabled(true);
+    ui->btn_c2t_confirm->setText("Create connection");
     ui->txt_port_name->clear();
     ui->txt_port_name->setText("Port_" + QString::number(connection_manager_->get_n()));
 }
@@ -979,16 +1056,24 @@ void KGroundControl::on_list_connections_itemSelectionChanged()
     if (items.size() == 1)
     {
         ui->groupBox_connection_ctrl->setEnabled(true);
+        const QSignalBlocker blocker(ui->checkBox_emit_system_heartbeat);
         ui->checkBox_emit_system_heartbeat->setChecked(emit is_heartbeat_emited(items[0]->text()));
-        ui->checkBox_emit_system_heartbeat->setCheckable(true);
     }
     else
     {
         ui->groupBox_connection_ctrl->setEnabled(false);
-        ui->checkBox_emit_system_heartbeat->setCheckable(false);
     }
 
-    update_port_status_txt(); //this causes seg fault for some reason
+    for (int i = 0; i < ui->list_connections->count(); ++i) {
+        auto *item = ui->list_connections->item(i);
+        const QSignalBlocker blocker(ui->list_connections);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        const bool enabled = connection_manager_->is_enabled(item->text());
+        item->setCheckState(enabled ? Qt::Checked : Qt::Unchecked);
+
+        item->setToolTip("Check to enable, uncheck to disable. Double-click to edit.");
+    }
+    update_port_status_txt();
     // if (items.size() == 1) ui->txt_port_info->setText(emit get_port_settings_QString(items[0]->text()));
     // else if (items.size() > 1)
     // {
@@ -998,13 +1083,195 @@ void KGroundControl::on_list_connections_itemSelectionChanged()
 
 void KGroundControl::update_port_status_txt(void)
 {
-    QList<QListWidgetItem*> items = ui->list_connections->selectedItems();
+    const auto items = ui->list_connections->selectedItems();
     ui->txt_port_info->clear();
-    if (items.size() == 1) ui->txt_port_info->setText(emit get_port_settings_QString(items[0]->text()));
-    else if (items.size() > 1)
-    {
-        foreach (QListWidgetItem* item, items) ui->txt_port_info->append(emit get_port_settings_QString(item->text()));
+    for (auto *item : items) {
+        const QString name = item->text();
+        Generic_Port *port = nullptr;
+        connection_manager_->get_port(name, &port);
+        const QString error = port ? port->property("lastError").toString() : QString();
+        QString details = "<h3>" + name.toHtmlEscaped() + "</h3>";
+        if (!error.isEmpty()) details += "<p>" + error.toHtmlEscaped() + "</p>";
+        const auto field = [](const QString &label, const QString &value) {
+            return "<tr><td style='padding:0 16px 0 0'>" + label +
+                "</td><td style='padding:0'>" + value.toHtmlEscaped() + "</td></tr>";
+        };
+        details += "<table cellspacing='0' cellpadding='0'>";
+        details += field("Enabled", connection_manager_->is_enabled(name) ? "Yes" : "No");
+        details += field("Emit heartbeat", connection_manager_->is_heartbeat_emited(name) ? "Yes" : "No");
+        connection_type type;
+        if (connection_manager_->get_port_type(name, type) && type == UDP) {
+            udp_settings settings;
+            connection_manager_->get_port_settings(name, &settings);
+            details += field("Transport", "UDP");
+            const QString bound = port && connection_manager_->is_enabled(name)
+                ? port->property("boundAddress").toString() : QString();
+            details += field("Listen address", settings.local_address.get_QString());
+            details += field("Listen port", QString::number(settings.local_port));
+            if (!bound.isEmpty() && bound != settings.local_address.get_QString())
+                details += field("Bound address", bound);
+            details += field("Send to", settings.host_address.get_QString() + ":" + QString::number(settings.host_port));
+        } else {
+            serial_settings settings;
+            connection_manager_->get_port_settings(name, &settings);
+            details += field("Transport", "Serial");
+            details += field("Device", settings.uart_name);
+            details += field("Baud rate", QString::number(settings.baudrate));
+            details += field("Data bits", QString::number(settings.DataBits));
+            const QMap<QSerialPort::Parity, QString> parityNames{
+                {QSerialPort::NoParity, "None"}, {QSerialPort::EvenParity, "Even"},
+                {QSerialPort::OddParity, "Odd"}, {QSerialPort::SpaceParity, "Space"},
+                {QSerialPort::MarkParity, "Mark"}
+            };
+            details += field("Parity", parityNames.value(settings.Parity, "Unknown"));
+            details += field("Stop bits", settings.StopBits == QSerialPort::OneAndHalfStop
+                ? "1.5" : QString::number(settings.StopBits));
+            const QMap<QSerialPort::FlowControl, QString> flowNames{
+                {QSerialPort::NoFlowControl, "None"}, {QSerialPort::HardwareControl, "Hardware"},
+                {QSerialPort::SoftwareControl, "Software"}
+            };
+            details += field("Flow control", flowNames.value(settings.FlowControl, "Unknown"));
+        }
+        QSettings saved;
+        saved.beginGroup("connection_manager");
+        saved.beginGroup(name);
+        generic_thread_settings thread;
+        thread.load(saved);
+        details += field("Processing rate", QString::number(thread.update_rate_hz) + " Hz");
+        details += field("Priority", default_ui_config::Priority::value2key(thread.priority));
+        QVector<QString> targets;
+        connection_manager_->get_routing(name, targets);
+        QStringList relayNames;
+        for (const QString &target : targets) relayNames.append(target);
+        details += field("Relay targets", relayNames.isEmpty() ? "None" : relayNames.join(", "));
+        details += "</table>";
+        ui->txt_port_info->append(details);
     }
+}
+
+void KGroundControl::setup_connection_controls()
+{
+    ui->cmbx_uart->setEditable(true);
+    ui->cmbx_baudrate->setEditable(true);
+    ui->cmbx_host_address->setEditable(true);
+    ui->cmbx_local_address->setEditable(true);
+    ui->txt_port_name->setMaxLength(64);
+    auto *edit = new QPushButton("Edit connection", this);
+    ui->verticalLayout_5->insertWidget(0, edit);
+    ui->verticalLayout_5->removeWidget(ui->checkBox_emit_system_heartbeat);
+    ui->verticalLayout_5->addWidget(ui->checkBox_emit_system_heartbeat);
+    connect(edit, &QPushButton::clicked, this, &KGroundControl::edit_connection);
+    connect(ui->list_connections, &QListWidget::itemDoubleClicked, this,
+            [this]() { edit_connection(); });
+    connect(ui->list_connections, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
+        connection_manager_->set_enabled(connection_manager_->port_name(item->data(Qt::UserRole).toULongLong()), item->checkState() == Qt::Checked);
+    });
+    auto *presets = new QHBoxLayout;
+    auto *hint = new QLabel("Remote = destination. Local = address/port KGC listens on.", this);
+    hint->setObjectName("udpPresetHint");
+    hint->setWordWrap(true);
+    ui->verticalLayout_3->insertLayout(1, presets);
+    ui->verticalLayout_3->insertWidget(2, hint);
+    const auto preset = [this, presets, hint](const QString &title, int remotePort, int localPort, bool wsl) {
+        auto *button = new QPushButton(title, this);
+        button->setProperty("udpPreset", true);
+        presets->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [this, remotePort, localPort, wsl, hint]() {
+            if (!ui->btn_c2t_udp->isEnabled() && !ui->btn_c2t_udp->isChecked()) return;
+            ui->btn_c2t_udp->setChecked(true);
+            hint->setText(wsl
+                ? "WSL: send to its IPv4 address on 18570. Configure PX4 broadcasting or its destination as the Windows host IP. Check the firewall. Ports are for instance 0."
+                : remotePort == 18570
+                    ? "PX4 instance 0: KGC listens on 14550 and sends to 18570. This GCS port can also receive forwarded telemetry from KGC."
+                    : "QGC: KGC sends to 127.0.0.1:14550. Configure QGC forwarding to 127.0.0.1:14551 for return traffic.");
+            ui->cmbx_local_address->setCurrentText("0.0.0.0");
+            ui->cmbx_host_address->setCurrentText(wsl ? "" : "127.0.0.1");
+            ui->txt_host_port->setText(QString::number(remotePort));
+            ui->txt_local_port->setText(QString::number(localPort));
+            if (wsl) {
+                ui->cmbx_host_address->lineEdit()->setPlaceholderText("WSL IPv4 address (hostname -I in WSL)");
+                ui->cmbx_host_address->setFocus();
+#ifdef Q_OS_WIN
+                auto *process = new QProcess(this);
+                connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+                        [this, process](int exitCode, QProcess::ExitStatus status) {
+                    if (exitCode == 0 && status == QProcess::NormalExit && ui->cmbx_host_address->currentText().isEmpty()) {
+                        QString addresses = QString::fromUtf8(process->readAllStandardOutput());
+                        addresses.remove(QChar(0));
+                        for (const QString &candidate : addresses.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts)) {
+                            QHostAddress address;
+                            if (address.setAddress(candidate) && address.protocol() == QAbstractSocket::IPv4Protocol &&
+                                !address.isLoopback()) {
+                                ui->cmbx_host_address->setCurrentText(candidate);
+                                break;
+                            }
+                        }
+                    }
+                    process->deleteLater();
+                });
+                connect(process, &QProcess::errorOccurred, process, &QObject::deleteLater);
+                QTimer::singleShot(5000, process, [process]() {
+                    if (process->state() != QProcess::NotRunning) process->kill();
+                });
+                process->start(qEnvironmentVariable("SystemRoot") + "/System32/wsl.exe", {"--exec", "hostname", "-I"});
+#endif
+            }
+        });
+        return button;
+    };
+    preset("QGC", 14550, 14551, false)->setToolTip("Send to QGroundControl on localhost:14550. Configure QGC forwarding to KGC port 14551 for return traffic.");
+    preset("PX4 SITL - localhost", 18570, 14550, false)->setToolTip("PX4 instance 0 GCS link. KGC listens on 14550 and sends to PX4 on 18570.");
+#ifdef Q_OS_WIN
+    preset("PX4 SITL - WSL", 18570, 14550, true)->setToolTip("Enter the WSL IPv4 address. Enable PX4 broadcasting or configure PX4 to send to the Windows host address. Instance 0 defaults.");
+#endif
+}
+
+void KGroundControl::edit_connection()
+{
+    const auto items = ui->list_connections->selectedItems();
+    if (items.size() != 1) return;
+    const QString name = items[0]->text();
+    connection_type type;
+    if (!connection_manager_->get_port_type(name, type)) return;
+    on_btn_add_comm_clicked();
+    editing_connection_id_ = connection_manager_->port_id(name);
+    ui->txt_port_name->setText(name);
+    ui->txt_port_name->setEnabled(true);
+    ui->btn_c2t_udp->setChecked(type == UDP);
+    ui->btn_c2t_serial->setChecked(type == Serial);
+    ui->btn_c2t_udp->setEnabled(false);
+    ui->btn_c2t_serial->setEnabled(false);
+    ui->btn_c2t_confirm->setText("Save changes");
+    for (auto *button : findChildren<QPushButton *>())
+        if (button->property("udpPreset").toBool()) button->setEnabled(type == UDP);
+    if (type == UDP) {
+        udp_settings settings;
+        connection_manager_->get_port_settings(name, &settings);
+        ui->cmbx_host_address->setCurrentText(settings.host_address.get_QString());
+        ui->cmbx_local_address->setCurrentText(settings.local_address.get_QString());
+        ui->txt_host_port->setText(QString::number(settings.host_port));
+        ui->txt_local_port->setText(QString::number(settings.local_port));
+    } else {
+        serial_settings settings;
+        connection_manager_->get_port_settings(name, &settings);
+        ui->cmbx_uart->setCurrentText(settings.uart_name);
+        ui->cmbx_baudrate->setCurrentText(QString::number(settings.baudrate));
+        ui->cmbx_databits->setCurrentText(QString::number(settings.DataBits));
+        const QStringList parity{"No Parity", "Even Parity", "Odd Parity", "Space Parity", "Mark Parity"};
+        const int values[]{QSerialPort::NoParity, QSerialPort::EvenParity, QSerialPort::OddParity, QSerialPort::SpaceParity, QSerialPort::MarkParity};
+        for (int i = 0; i < 5; ++i) if (settings.Parity == values[i]) ui->cmbx_parity->setCurrentText(parity[i]);
+        ui->cmbx_stopbits->setCurrentText(settings.StopBits == QSerialPort::TwoStop ? "Two Stop" :
+            settings.StopBits == QSerialPort::OneAndHalfStop ? "One and Half Stop" : "One Stop");
+        ui->btn_flow_control_on->setChecked(settings.FlowControl == QSerialPort::HardwareControl);
+        ui->btn_no_flow_control->setChecked(settings.FlowControl == QSerialPort::NoFlowControl);
+    }
+    QSettings saved;
+    saved.beginGroup("connection_manager");
+    saved.beginGroup(name);
+    generic_thread_settings thread;
+    thread.load(saved);
+    ui->txt_read_rate->setText(QString::number(thread.update_rate_hz));
+    ui->cmbx_priority->setCurrentText(default_ui_config::Priority::value2key(thread.priority));
 }
 
 void KGroundControl::updateAllWidgetsFont(QWidget* parent, const QFont& font)
@@ -1178,7 +1445,11 @@ void KGroundControl::on_btn_mocap_clicked()
     connect(this, &KGroundControl::about2close, mocap_manager_, &mocap_manager::close);
     connect(this, &KGroundControl::close_mocap, mocap_manager_, &mocap_manager::close);
 
-    connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_, &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
+    connect(connection_manager_, &connection_manager::port_renamed, mocap_manager_,
+                    [manager = mocap_manager_](quint64, const QString &oldName, const QString &newName) {
+                        manager->rename_port(oldName, newName);
+                    });
+            connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_, &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
     connect(mocap_manager_, &mocap_manager::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
     connect(mocap_manager_, &mocap_manager::get_port_pointer, connection_manager_, &connection_manager::get_port, Qt::DirectConnection);
 
@@ -1217,7 +1488,12 @@ void KGroundControl::on_btn_relay_clicked()
             connect(connection_manager_, &connection_manager::port_names_updated,
                     &relay_dialog, &RelayDialog::update_ports);
             connect(&relay_dialog, &RelayDialog::selected_items, connection_manager_, &connection_manager::update_routing, Qt::SingleShotConnection);
+            connect(connection_manager_, &connection_manager::port_renamed, &relay_dialog,
+                    [&relay_dialog](quint64, const QString &oldName, const QString &newName) {
+                        relay_dialog.rename_port(oldName, newName);
+                    });
             relay_dialog.exec();
+            update_port_status_txt();
         }
     }
 

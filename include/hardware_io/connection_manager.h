@@ -63,7 +63,7 @@ public:
 
 signals:
     bool read_message(void* message, int mavlink_channel_);
-    bool message_received(void* message, qint64 msg_time_stamp);
+    bool message_received(void* message, qint64 msg_time_stamp, quint64 generation);
     int write_message(void* message);
 
 private:
@@ -128,6 +128,8 @@ signals:
     QString port_read_thread_settings_QString_request(void);
 
     void port_names_updated(QVector<QString> current_port_names);
+    void port_renamed(quint64 id, QString oldName, QString newName);
+    void connection_info_updated(quint64 id);
 
     int write_message(void* message);
 
@@ -171,6 +173,14 @@ public slots:
 
     bool get_ports(QVector<QString> &port_names_out, QVector<Generic_Port*> &Ports_out);//for external liking
     bool get_port(QString port_name, Generic_Port** port);
+    bool set_enabled(const QString &name, bool enabled);
+    bool is_enabled(const QString &name) const;
+    quint64 port_id(const QString &name) const;
+    QString port_name(quint64 id) const;
+    bool rename(quint64 id, const QString &name);
+    bool get_port_by_id(quint64 id, Generic_Port **port);
+    bool edit(const QString &name, connection_type type, void *settings,
+              generic_thread_settings *threadSettings);
 private:
 
     bool add_routing(QString src_port_name_, QString target_port_name);
@@ -186,7 +196,17 @@ private:
     QVector<port_read_thread*> PortThreads;
     QVector<bool> heartbeat_emited;
 
-    QVector<QVector<QString>> routing_table;
+    QVector<QVector<quint64>> routing_table;
+    QHash<QString, quint64> name_ids_;
+    static QString name_key(const QString &name) {
+#ifdef Q_OS_WIN
+        return name.toCaseFolded();
+#else
+        return name;
+#endif
+    }
+    QHash<quint64, Generic_Port *> id_ports_;
+    void save_routing(int index);
 
     system_status_thread* systhread_ = nullptr;
 };

@@ -155,6 +155,7 @@ void serial_settings::save(QSettings &settings)
     settings.setValue("DataBits", static_cast<int32_t>(DataBits));
     settings.setValue("Parity", static_cast<int32_t>(Parity));
     settings.setValue("FlowControl", static_cast<int32_t>(FlowControl));
+    settings.setValue("StopBits", static_cast<int32_t>(StopBits));
     settings.endGroup();
 }
 bool serial_settings::load(QSettings &settings)
@@ -172,6 +173,7 @@ bool serial_settings::load(QSettings &settings)
     DataBits = static_cast<QSerialPort::DataBits>(settings.value("DataBits").toInt());
     Parity = static_cast<QSerialPort::Parity>(settings.value("Parity").toInt());
     FlowControl = static_cast<QSerialPort::FlowControl>(settings.value("FlowControl").toInt());
+    StopBits = static_cast<QSerialPort::StopBits>(settings.value("StopBits", QSerialPort::OneStop).toInt());
     settings.endGroup();
     return true;
 }

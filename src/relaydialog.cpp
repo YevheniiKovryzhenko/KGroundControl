@@ -83,3 +83,13 @@ void RelayDialog::update_ports(QVector<QString> ports)
         if (!port.isEmpty() && port != port_name) ui->listWidget->addItem(port);
     set_selected_ports(selected);
 }
+
+void RelayDialog::rename_port(const QString &oldName, const QString &newName)
+{
+    if (port_name == oldName) {
+        port_name = newName;
+        ui->txt->setText("Select relay targets for " + port_name);
+    }
+    for (int i = 0; i < ui->listWidget->count(); ++i)
+        if (ui->listWidget->item(i)->text() == oldName) ui->listWidget->item(i)->setText(newName);
+}

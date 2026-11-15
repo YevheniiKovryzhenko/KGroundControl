@@ -171,8 +171,8 @@ public:
 public slots:
     unsigned int get_n(void);
     bool update(void* new_msg, qint64 msg_time_stamp);
-    bool update_from_source(const QString &source, void *message, qint64 timestamp);
-    void remove_source(const QString &source);
+    bool update_from_source(quint64 source, void *message, qint64 timestamp);
+    void remove_source(quint64 source);
     bool toggle_arm_state(QString port_name, uint8_t sys_id_, mavlink_enums::mavlink_component_id mav_component_, bool flag, bool force);
 
     bool get_msg(uint8_t sys_id_, mavlink_enums::mavlink_component_id mav_component_, QString msg_name, void *msg_out, CQueue<qint64> &timestamps_out);
@@ -204,7 +204,7 @@ private:
 
     QMutex* mutex = nullptr;
     QVector<mavlink_data_aggregator*> msgs;
-    QHash<QString, QSet<int>> source_endpoints_;
+    QHash<quint64, QSet<int>> source_endpoints_;
 
     kgroundcontrol_settings kgroundcontrol_settings_;
 };

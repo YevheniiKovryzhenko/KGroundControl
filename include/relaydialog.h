@@ -46,6 +46,7 @@ class RelayDialog : public QDialog
     Q_OBJECT
 
 public:
+    void rename_port(const QString &oldName, const QString &newName);
     explicit RelayDialog(QWidget *parent, QString src_port_name, QVector<QString> available_port_names);
     ~RelayDialog();
     void set_selected_ports(const QVector<QString> &ports);

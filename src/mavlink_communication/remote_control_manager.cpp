@@ -538,6 +538,8 @@ namespace remote_control {
     void manager::setConnectionManager(connection_manager* cm)
     {
         m_connectionManager = cm;
+        connect(cm, &connection_manager::port_renamed, this,
+                [this](quint64, const QString &oldName, const QString &newName) { renamePort(oldName, newName); });
     }
 
     // checkRelayConnectable: port in avail list AND sysid seen AND compid observed.
@@ -547,7 +549,8 @@ namespace remote_control {
         auto *th = m_relayThreads.at(idx);
         if (!th) return false;
         JoystickRelaySettings s = th->currentSettings();
-        bool portOk = !s.Port_Name.isEmpty() && m_availPorts.contains(s.Port_Name);
+        bool portOk = !s.Port_Name.isEmpty() && m_availPorts.contains(s.Port_Name) &&
+            (!m_connectionManager || m_connectionManager->is_enabled(s.Port_Name));
         bool sysOk  = m_availSysids.contains(s.sysid);
         bool compOk = m_availCompids.value(s.sysid).contains(s.compid);
         return portOk && sysOk && compOk;
@@ -636,6 +639,26 @@ namespace remote_control {
         // even when the run state hasn't changed (e.g. relay not yet enabled by the
         // user but port/sysid/compid just became available for the first time).
         emit relayStateChanged(idx, connectable, userWants);
+    }
+
+    void manager::renamePort(const QString &oldName, const QString &newName)
+    {
+        for (QString &name : m_availPorts) if (name == oldName) name = newName;
+        for (QString &name : m_relayCurWiredPort) if (name == oldName) name = newName;
+        for (int index = 0; index < m_relaySettings.size(); ++index) {
+            if (m_relaySettings[index].Port_Name != oldName) continue;
+            auto settings = m_relaySettings[index];
+            settings.Port_Name = newName;
+            updateRelaySettings(index, settings);
+        }
+        for (int index = 0; index < m_commandSettings.size(); ++index) {
+            if (m_commandSettings[index].Port_Name != oldName) continue;
+            auto settings = m_commandSettings[index];
+            settings.Port_Name = newName;
+            updateCommandSettings(index, settings);
+        }
+        saveRelays();
+        saveCommands();
     }
 
     void manager::onPortsUpdated(const QStringList& ports)
@@ -1018,7 +1041,8 @@ namespace remote_control {
     bool manager::isCommandConnectable(int idx) {
         if (idx < 0 || idx >= m_commandSettings.size()) return false;
         const auto& s = m_commandSettings[idx];
-        bool portOk = !s.Port_Name.isEmpty() && m_availPorts.contains(s.Port_Name);
+        bool portOk = !s.Port_Name.isEmpty() && m_availPorts.contains(s.Port_Name) &&
+            (!m_connectionManager || m_connectionManager->is_enabled(s.Port_Name));
         bool sysOk  = m_availSysids.contains(s.sysid);
         bool compOk = m_availCompids.value(s.sysid).contains(s.compid);
         return portOk && sysOk && compOk;

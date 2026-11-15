@@ -568,7 +568,7 @@ void mavlink_manager::clear(void)
     emit sysid_list_changed({});
 }
 
-bool mavlink_manager::update_from_source(const QString &source, void *message, qint64 timestamp)
+bool mavlink_manager::update_from_source(quint64 source, void *message, qint64 timestamp)
 {
     if (!message) return false;
     const auto *msg = static_cast<mavlink_message_t *>(message);
@@ -576,7 +576,7 @@ bool mavlink_manager::update_from_source(const QString &source, void *message, q
     return update(message, timestamp);
 }
 
-void mavlink_manager::remove_source(const QString &source)
+void mavlink_manager::remove_source(quint64 source)
 {
     const auto oldSystems = get_sysids();
     source_endpoints_.remove(source);

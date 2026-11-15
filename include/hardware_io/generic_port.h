@@ -37,6 +37,8 @@
 
 #include <QObject>
 #include <QString>
+#include <QMutex>
+#include <QMutexLocker>
 
 //#include "mavlink_types.h"
 #include "settings.h"
@@ -62,11 +64,12 @@ public:
     virtual void save_settings(QSettings &qsettings)=0;
     virtual void load_settings(QSettings &qsettings)=0;
 
-    void set_logical_name(const QString& name) { logical_name_ = name; }
-    QString logical_name() const { return logical_name_; }
+    void set_logical_name(const QString& name) { QMutexLocker locker(&name_mutex_); logical_name_ = name; }
+    QString logical_name() const { QMutexLocker locker(&name_mutex_); return logical_name_; }
 
     // virtual void cleanup(void);
 signals:
+    void connection_failed(const QString &error);
     int ready_to_forward_new_data(QByteArray &new_data);
 
 public slots:
@@ -81,6 +84,7 @@ public slots:
     virtual void get_settings(void* current_settings)=0;
 
 private:
+    mutable QMutex name_mutex_;
     QString logical_name_ = "unknown_port";
 };
 

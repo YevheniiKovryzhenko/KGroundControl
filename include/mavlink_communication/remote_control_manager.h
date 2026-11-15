@@ -505,6 +505,7 @@ namespace remote_control {
         // Notify backend of currently-available ports/sysids/compids.
         // Backend will auto-enable/disable relay threads and rewire write_to_port.
         void onPortsUpdated(const QStringList& ports);
+        void renamePort(const QString &oldName, const QString &newName);
         void onSysidsUpdated(const QVector<uint8_t>& sysids);
         void onCompidsUpdated(uint8_t sysid, const QVector<mavlink_enums::mavlink_component_id>& compids);
         // Set the user's intent for a relay (called when UI checkbox toggled).

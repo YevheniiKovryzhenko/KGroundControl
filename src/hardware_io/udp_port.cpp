@@ -35,6 +35,7 @@
 #include <QErrorMessage>
 #include <QByteArray>
 #include <QNetworkDatagram>
+#include <QNetworkInterface>
 #include "hardware_io/udp_port.h"
 #include "logging/log_manager.h"
 
@@ -89,13 +90,16 @@ bool UDP_Port::toggle_heartbeat_emited(bool val)
 // ------------------------------------------------------------------------------
 void UDP_Port::read_port(void)
 {
-    mutex->lock();
-    QNetworkDatagram datagram = Port->receiveDatagram();
-    QByteArray new_data = datagram.data();
-    bytearray.append(new_data);
-    mutex->unlock();
-
-    emit ready_to_forward_new_data(new_data);
+    while (Port && Port->hasPendingDatagrams()) {
+        const QNetworkDatagram datagram = Port->receiveDatagram();
+        if (!datagram.isValid()) break;
+        QByteArray new_data = datagram.data();
+        {
+            QMutexLocker locker(mutex);
+            bytearray.append(new_data);
+        }
+        emit ready_to_forward_new_data(new_data);
+    }
 }
 // ------------------------------------------------------------------------------
 //   Read from Internal Buffer and Parse MAVLINK message
@@ -162,6 +166,7 @@ int UDP_Port::write_message(void* message)
 }
 int UDP_Port::write_to_port(QByteArray message)
 {
+    if (!property("active").toBool() || !Port || !Port->isOpen()) return -1;
     // Lock
     mutex->lock();
 
@@ -186,15 +191,43 @@ int UDP_Port::write_to_port(QByteArray message)
 // ------------------------------------------------------------------------------
 char UDP_Port::start(void)
 {
+    exiting = false;
+    bytearray.clear();
+    parser_message_ = {};
+    parser_status_ = {};
 
     // --------------------------------------------------------------------------
     //   SETUP PORT AND OPEN PORT
     // --------------------------------------------------------------------------
 
-    Port = new QUdpSocket(this);
-    if (!Port->bind(QHostAddress(settings.local_address.get_QString()), settings.local_port))
+    if (!Port) {
+        Port = new QUdpSocket(this);
+        connect(Port, &QUdpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError error) {
+            if (property("active").toBool() && error != QAbstractSocket::SocketTimeoutError &&
+                error != QAbstractSocket::TemporaryError)
+                emit connection_failed(Port->errorString());
+        });
+    }
+    QHostAddress localAddress(settings.local_address.get_QString());
+    const QHostAddress remoteAddress(settings.host_address.get_QString());
+    // Keep the PX4 GCS listener distinct from QGC's loopback destination.
+    if (localAddress == QHostAddress::AnyIPv4 && settings.local_port == 14550 && !remoteAddress.isLoopback()) {
+        for (const auto &network : QNetworkInterface::allInterfaces()) {
+            for (const auto &entry : network.addressEntries()) {
+                if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol && entry.prefixLength() > 0 &&
+                    remoteAddress.isInSubnet(entry.ip(), entry.prefixLength())) {
+                    localAddress = entry.ip();
+                    break;
+                }
+            }
+            if (localAddress != QHostAddress::AnyIPv4) break;
+        }
+    }
+    setProperty("boundAddress", localAddress.toString());
+    if (!Port->bind(localAddress, settings.local_port,
+                    QAbstractSocket::ShareAddress | QAbstractSocket::ReuseAddressHint))
     {
-        (new QErrorMessage)->showMessage(Port->errorString());
+        setProperty("lastError", Port->errorString());
         return -1;
     }
     else
@@ -202,7 +235,7 @@ char UDP_Port::start(void)
         Port->connectToHost(QHostAddress(settings.host_address.get_QString()), settings.host_port);
         if (!Port->waitForConnected())
         {
-            (new QErrorMessage)->showMessage(Port->errorString());
+            setProperty("lastError", Port->errorString());
             return -1;
         }
         Port->flush();
@@ -223,7 +256,7 @@ char UDP_Port::start(void)
 // ------------------------------------------------------------------------------
 void UDP_Port::stop()
 {
-    if (Port->isOpen())
+    if (Port && Port->isOpen())
     {
         disconnect(Port, &QUdpSocket::readyRead, this, &UDP_Port::read_port);
         Port->close();
@@ -241,7 +274,7 @@ int UDP_Port::_write_port(char *buf, unsigned len)
     mutex->lock();
 
     // Write packet via UDP link
-    len = Port->write(buf, len);
+    len = property("active").toBool() && Port && Port->isOpen() ? Port->write(buf, len) : -1;
 
 
     // Unlock

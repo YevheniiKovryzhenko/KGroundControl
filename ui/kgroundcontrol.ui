@@ -834,7 +834,7 @@
                    </size>
                   </property>
                   <property name="text">
-                   <string>Host Address:</string>
+                   <string>Remote Address:</string>
                   </property>
                  </widget>
                 </item>
@@ -859,7 +859,7 @@
                    </size>
                   </property>
                   <property name="text">
-                   <string>Local Port:</string>
+                   <string>Listen Port:</string>
                   </property>
                  </widget>
                 </item>
@@ -884,7 +884,7 @@
                    </size>
                   </property>
                   <property name="text">
-                   <string>Host Port:</string>
+                   <string>Remote Port:</string>
                   </property>
                  </widget>
                 </item>
@@ -909,7 +909,7 @@
                    </size>
                   </property>
                   <property name="text">
-                   <string>Local Address:</string>
+                   <string>Listen Address:</string>
                   </property>
                  </widget>
                 </item>

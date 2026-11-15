@@ -1925,6 +1925,19 @@ void mocap_manager::update_relay_mocap_frame_ids(QVector<int> frame_ids)
     update_relay_controls();
 }
 
+void mocap_manager::rename_port(const QString &oldName, const QString &newName)
+{
+    for (auto *relay : mocap_relay) {
+        mocap_relay_settings settings;
+        relay->get_settings(&settings);
+        if (settings.Port_Name == oldName) {
+            settings.Port_Name = newName;
+            relay->update_settings(&settings);
+        }
+    }
+    repopulate_relay_table();
+}
+
 void mocap_manager::update_relay_port_list(QVector<QString> new_port_list)
 {
     source_selection::sync(ui->cmbx_relay_port_name, QStringList(new_port_list.begin(), new_port_list.end()));
