@@ -218,7 +218,7 @@ char Serial_Port::start(void)
         connect(Port, &QSerialPort::errorOccurred, this, [this](QSerialPort::SerialPortError error) {
             if (property("active").toBool() && error != QSerialPort::NoError &&
                 error != QSerialPort::TimeoutError)
-                emit connection_failed(Port->errorString());
+                emit connection_failed(Port->errorString(), property("generation").toULongLong());
         });
     }
 
@@ -287,13 +287,13 @@ int Serial_Port::_write_port(char *buf, unsigned len)
     mutex->lock();
 
     // Write packet via serial link
-    len = property("active").toBool() && Port && Port->isOpen() ? Port->write(buf, len) : -1;
+    const int written = property("active").toBool() && Port && Port->isOpen() ? Port->write(buf, len) : -1;
 
     // Unlock
     mutex->unlock();
 
 
-    return len;
+    return written;
 }
 
 QString Serial_Port::get_settings_QString(void)

@@ -31,15 +31,14 @@
  *       the source code, as stated in the GNU Affero General Public License.
  *
  ****************************************************************************/
-
-#include "hardware_io/connection_manager.h"
-#include "hardware_io/serial_port.h"
-#include "hardware_io/udp_port.h"
-
 #include <QPointer>
 #include <QDateTime>
 #include <QErrorMessage>
 #include <QObject>
+
+#include "hardware_io/connection_manager.h"
+#include "hardware_io/serial_port.h"
+#include "hardware_io/udp_port.h"
 
 port_read_thread::port_read_thread(QObject* parent, generic_thread_settings *new_settings)
     : generic_thread(parent, new_settings)
@@ -296,8 +295,8 @@ bool connection_manager::add(QString new_port_name, \
     port_->setProperty("connectionId", id);
     port_->set_logical_name(new_port_name);
     port_->setProperty("active", false);
-    connect(port_, &Generic_Port::connection_failed, this, [this, id, port = QPointer<Generic_Port>(port_)](const QString &error) {
-        if (!port || !port->property("active").toBool()) return;
+    connect(port_, &Generic_Port::connection_failed, this, [this, id, port = QPointer<Generic_Port>(port_)](const QString &error, quint64 generation) {
+        if (!port || !port->property("active").toBool() || port->property("generation").toULongLong() != generation) return;
         port->setProperty("lastError", error);
         set_enabled(port_name(id), false);
     }, Qt::QueuedConnection);
@@ -309,7 +308,7 @@ bool connection_manager::add(QString new_port_name, \
     connect(new_port_thread, &port_read_thread::message_received, mavlink_manager_,
             [manager = mavlink_manager_, port = QPointer<Generic_Port>(port_), id](void *message, qint64 timestamp, quint64 generation) {
         if (port && port->property("active").toBool() && port->property("generation").toULongLong() == generation)
-            manager->update_from_source(id, message, timestamp);
+            manager->update_from_source(id, message, timestamp, generation);
         else delete static_cast<mavlink_message_t *>(message);
     }, Qt::QueuedConnection);
 
@@ -469,21 +468,24 @@ bool connection_manager::is_heartbeat_emited(QString port_name_)
     return false;
 }
 
-bool connection_manager::write_mavlink_msg_2port(QString port_name_, void* msg_)
+int connection_manager::write_mavlink_msg_2port(QString port_name_, void* msg_)
 {
-    mutex->lock();
-    for (int i = 0; i < n_connections; i++)
-    {
-        if (port_names[i] == port_name_)
-        {
-            connect(this, &connection_manager::write_message, Ports[i], &Generic_Port::write_message, static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
-            emit write_message(msg_);
-            mutex->unlock();
-            return true;
-        }
-    }
-    mutex->unlock();
-    return false;
+    QMutexLocker locker(mutex);
+    auto *port = id_ports_.value(port_id(port_name_));
+    if (!msg_ || !port || !port->property("active").toBool()) return -1;
+    return port->write_message(msg_);
+}
+
+bool connection_manager::can_command(QString port, uint8_t system, mavlink_enums::mavlink_component_id component)
+{
+    return is_enabled(port) && mavlink_manager_ && mavlink_manager_->source_has_endpoint(port_id(port), system, component);
+}
+
+void connection_manager::write_report_request(quint64 connection, quint64 session, const QByteArray &bytes)
+{
+    auto *port = id_ports_.value(connection);
+    if (port && port->property("active").toBool() && port->property("generation").toULongLong() == session)
+        port->write_to_port(bytes);
 }
 
 // void connection_manager::relay_parsed_hearbeat(void* parsed_heartbeat_msg_)
@@ -628,7 +630,7 @@ bool connection_manager::add_routing(QString source, QString target)
 {
     const int index = port_names.indexOf(source);
     Generic_Port *destination = id_ports_.value(port_id(target));
-    if (index < 0 || !destination || source == target) return false;
+    if (index < 0 || !destination || port_id(source) == port_id(target)) return false;
     const quint64 id = port_id(target);
     if (!routing_table[index].contains(id)) {
         connect(Ports[index], &Generic_Port::ready_to_forward_new_data,

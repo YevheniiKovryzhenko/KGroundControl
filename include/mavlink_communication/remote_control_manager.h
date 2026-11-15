@@ -1,3 +1,4 @@
+#include "mavlink_communication/flight_mode_discovery.h"
 
 /****************************************************************************
  *
@@ -78,7 +79,7 @@ public:
     int priority = 0;
     bool enabled = true;          // user-visible enabled state
     bool auto_disabled = false;    // set when port disappears automatically
-    bool enable_extensions = false; // manual_control only: send extension fields (buttons2, s/t, aux1-6)
+    bool enable_extensions = true; // manual_control only: send extension fields (buttons2, s/t, aux1-6)
 };
 
 class JoystickCommandSettings {
@@ -94,6 +95,7 @@ public:
 
     class SetModeParams {
     public:
+        QMap<int, QString> modeKeys;
         void save(QSettings &s) const;
         void load(QSettings &s);
     };
@@ -115,6 +117,8 @@ public:
 };
 
 namespace remote_control {
+    QByteArray encodeJoystickControls(const JoystickRelaySettings &settings, const QVector<int> &roles, kgroundcontrol_settings sender, const QVector<QString> &values = {});
+
     // Return the relay field order used by both UI and backend processing.
     QVector<QString> relayFieldNames(const JoystickRelaySettings& settings);
 
@@ -137,6 +141,7 @@ namespace remote_control {
 
         void run() override;
         void requestStop();
+        void updateFieldValues(const QVector<QString> &values);
         void updateSettings(const JoystickRelaySettings& relay_settings, const QVector<int>& field_roles);
 
         // Port name this thread relays to (thread-safe copy)
@@ -156,6 +161,7 @@ namespace remote_control {
     private:
         JoystickRelaySettings relaySettings;
         QVector<int> fieldRoles;
+        QVector<QString> fieldValues;
         bool stopRequested = false;
 
         kgroundcontrol_settings kgroundcontrol_settings_;
@@ -486,6 +492,7 @@ namespace remote_control {
         // access to joystick device information
         QStringList deviceNames() const;
         int deviceCount() const;
+        void applyDeviceCalibration(const QString &hardwareId);
 
         // Accessors for axis/button/pov managers
         const QVector<remote_control::channel::axis::joystick::manager*>& axisManagers() const { return m_axisManagers; }
@@ -525,6 +532,11 @@ namespace remote_control {
         void saveCommands();
         void loadCommands();
         bool isCommandConnectable(int idx);
+        FlightModeDiscovery *commandModes(int idx);
+        void observeVehicle(quint64 connection, const mavlink_message_t &message);
+        static QList<int> flightModeRoles();
+        static QString modeRoleName(int role);
+
 
     public slots:
         void update_kgroundcontrol_settings(kgroundcontrol_settings* kground_control_settings_in_);
@@ -549,6 +561,11 @@ namespace remote_control {
 
         void commandStateChanged(int idx, bool connectable);
         void commandCountChanged();
+        void commandModesChanged(QString uid);
+        bool armRequest(QString port, uint8_t system, mavlink_enums::mavlink_component_id component, bool active, bool force);
+        bool modeRequest(QString port, uint8_t system, mavlink_enums::mavlink_component_id component, uint16_t command, float p1, float p2, float p3);
+        bool terminationRequest(QString port, uint8_t system, mavlink_enums::mavlink_component_id component);
+
 
         void kgroundcontrol_settings_updated(kgroundcontrol_settings* kground_control_settings_in_);
     private:
@@ -593,7 +610,7 @@ namespace remote_control {
         
         void onRoleValueUpdated(int role, qreal value);
         
-        void sendMavlinkMessage(const QString& portName, const mavlink_message_t& msg);
+        QHash<QString, FlightModeDiscovery *> m_modeCatalogs;
         void sendArmDisarmCommand(const JoystickCommandSettings& cmd, bool active);
         void sendSetModeCommand(const JoystickCommandSettings& cmd, int role);
         void sendFlightTerminationCommand(const JoystickCommandSettings& cmd);

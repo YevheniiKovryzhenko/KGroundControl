@@ -147,6 +147,7 @@ FetchContent_Declare(
     GIT_TAG        main
 )
 FetchContent_MakeAvailable(ulog_cpp)
+include(VehicleReportsDependencies)
 
 # Configure for static Qt builds
 if(FORCE_QT_STATIC OR QT_STATIC_BUILD)
@@ -175,6 +176,7 @@ set(PROJECT_HEADERS
     include/hardware_io/connection_manager.h
     include/hardware_io/generic_port.h
     include/hardware_io/joystick.h
+    include/hardware_io/button_input.h
     include/hardware_io/joystick_manager.h
     include/hardware_io/serial_port.h
     include/hardware_io/udp_port.h
@@ -184,6 +186,10 @@ set(PROJECT_HEADERS
     include/mavlink_communication/mavlink_inspector.h
     include/mavlink_communication/remote_control_manager.h
     include/mavlink_communication/keybinddialog.h
+    include/mavlink_communication/flight_mode_discovery.h
+    include/mavlink_communication/flight_mode_controls.h
+    include/mavlink_communication/vehicle_reports.h
+    include/mavlink_communication/vehicle_reports_view.h
     
     # Motion Capture group
     include/mocap/fake_mocap_dialog.h
@@ -214,6 +220,7 @@ set(PROJECT_SOURCES
     # Hardware I/O group
     src/hardware_io/connection_manager.cpp
     src/hardware_io/joystick.cpp
+    src/hardware_io/button_input.cpp
     src/hardware_io/joystick_manager.cpp
     src/hardware_io/serial_port.cpp
     src/hardware_io/udp_port.cpp
@@ -222,6 +229,10 @@ set(PROJECT_SOURCES
     src/mavlink_communication/mavlink_inspector.cpp
     src/mavlink_communication/remote_control_manager.cpp
     src/mavlink_communication/keybinddialog.cpp
+    src/mavlink_communication/flight_mode_discovery.cpp
+    src/mavlink_communication/flight_mode_controls.cpp
+    src/mavlink_communication/vehicle_reports.cpp
+    src/mavlink_communication/vehicle_reports_view.cpp
     
     # Motion Capture group
     src/mocap/fake_mocap_dialog.cpp
@@ -323,6 +334,10 @@ target_link_libraries(KGroundControl PRIVATE Qt${QT_VERSION_MAJOR}::Network)
 
 # Link all the outside libraries used in this project (from libs folder and FetchContent):
 target_link_libraries(KGroundControl PRIVATE mavlink)
+target_link_libraries(KGroundControl PRIVATE libevents_parser libevents_health_and_arming_checks liblzma)
+target_include_directories(KGroundControl PRIVATE ${vehicle_events_SOURCE_DIR}/libs/cpp)
+set_property(SOURCE src/mavlink_communication/vehicle_reports.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${vehicle_xz_SOURCE_DIR}/src/liblzma/api)
+set_property(SOURCE src/mavlink_communication/vehicle_reports.cpp APPEND PROPERTY COMPILE_DEFINITIONS LZMA_API_STATIC)
 target_link_libraries(KGroundControl PRIVATE optitrack)
 # Do not link SDL2main when using Qt (Qt provides its own WinMain entrypoint).
 # Define SDL_MAIN_HANDLED so SDL does not redefine main.

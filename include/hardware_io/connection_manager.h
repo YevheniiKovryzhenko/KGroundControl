@@ -152,7 +152,9 @@ public slots:
 
     bool switch_emit_heartbeat(QString port_name_, bool on_off_val);
     bool is_heartbeat_emited(QString port_name_);
-    bool write_mavlink_msg_2port(QString port_name_, void* msg_);
+    int write_mavlink_msg_2port(QString port_name_, void* msg_);
+    bool can_command(QString port, uint8_t system, mavlink_enums::mavlink_component_id component);
+    void write_report_request(quint64 connection, quint64 session, const QByteArray &bytes);
 
 
     QString get_port_settings_QString(QString port_name_);

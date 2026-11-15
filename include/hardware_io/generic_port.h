@@ -69,8 +69,8 @@ public:
 
     // virtual void cleanup(void);
 signals:
-    void connection_failed(const QString &error);
-    int ready_to_forward_new_data(QByteArray &new_data);
+    void connection_failed(const QString &error, quint64 generation);
+    void ready_to_forward_new_data(const QByteArray &new_data);
 
 public slots:
     virtual bool read_message(void* message, int mavlink_channel_)=0;

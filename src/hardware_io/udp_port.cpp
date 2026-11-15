@@ -205,7 +205,7 @@ char UDP_Port::start(void)
         connect(Port, &QUdpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError error) {
             if (property("active").toBool() && error != QAbstractSocket::SocketTimeoutError &&
                 error != QAbstractSocket::TemporaryError)
-                emit connection_failed(Port->errorString());
+                emit connection_failed(Port->errorString(), property("generation").toULongLong());
         });
     }
     QHostAddress localAddress(settings.local_address.get_QString());
@@ -274,14 +274,14 @@ int UDP_Port::_write_port(char *buf, unsigned len)
     mutex->lock();
 
     // Write packet via UDP link
-    len = property("active").toBool() && Port && Port->isOpen() ? Port->write(buf, len) : -1;
+    const int written = property("active").toBool() && Port && Port->isOpen() ? Port->write(buf, len) : -1;
 
 
     // Unlock
     mutex->unlock();
 
 
-    return len;
+    return written;
 }
 
 QString UDP_Port::get_settings_QString(void)

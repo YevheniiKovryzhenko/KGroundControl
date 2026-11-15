@@ -1362,6 +1362,7 @@ void Joystick_manager::on_comboBox_joysticopt_currentTextChanged(const QString &
     QJoystickDevice *dev = joysticks->getInputDevice(current_joystick_id);
     if (dev) {
         joysticks->loadCalibration(dev->hardwareId);
+        if (auto *manager = remote_control::global_manager()) manager->applyDeviceCalibration(dev->hardwareId);
         // NOTE: do not clear other devices here; uniqueness is
         // maintained at modification time, not on load.  Clearing on
         // load can accidentally wipe recent assignments made while a
@@ -1856,78 +1857,11 @@ void Joystick_manager::on_pushButton_import_clicked()
         // Persist clean validated configurations automatically
         joysticks->saveCalibration(dev->hardwareId);
         
-        QList<JoystickAxisBar*> axisBars = axes_container->findChildren<JoystickAxisBar*>();
-        for (JoystickAxisBar *bar : axisBars)
-        {
-            int axis = bar->axisId;
-            if (axis >= 0 && axis < dev->axisCalibration.count())
-            {
-                const CalibrationEntry &c = dev->axisCalibration.at(axis);
-                if (bar->joystick) bar->joystick->set_calibration_values(c.raw_min, c.raw_max, c.invert);
-                
-                QCheckBox *rev = axes_container->findChild<QCheckBox*>(QStringLiteral("axis_reverse_") + QString::number(axis));
-                if (rev)
-                {
-                    rev->blockSignals(true);
-                    rev->setChecked(c.invert);
-                    rev->blockSignals(false);
-                }
-                
-                QComboBox *cb = axes_container->findChild<QComboBox*>(QStringLiteral("axis_role_") + QString::number(axis));
-                if (cb)
-                {
-                    cb->blockSignals(true);
-                    cb->setCurrentIndex(c.mapped_role >= 0 ? c.mapped_role : 0);
-                    cb->blockSignals(false);
-                    if (bar->joystick && c.mapped_role >= 0) bar->joystick->set_role(c.mapped_role);
-                }
-            }
-        }
-        
-        QList<JoystickButton*> buttons = buttons_container->findChildren<JoystickButton*>();
-        for (JoystickButton *b : buttons)
-        {
-            int btn = b->buttonId;
-            if (btn >= 0 && btn < dev->buttonRole.count())
-            {
-                int role = dev->buttonRole.at(btn);
-                if (b->button) { 
-                    if (role >= 0) b->button->set_role(role); 
-                }
-                
-                QComboBox *cb = buttons_container->findChild<QComboBox*>(QStringLiteral("button_role_") + QString::number(btn));
-                if (cb)
-                {
-                    cb->blockSignals(true);
-                    cb->setCurrentIndex(role >= 0 ? role : 0);
-                    cb->blockSignals(false);
-                }
-            }
-        }
-
-        QList<QComboBox*> povBoxes = povs_container->findChildren<QComboBox*>();
-        for (QComboBox *cb : povBoxes)
-        {
-            QString name = cb->objectName();
-            if (name.startsWith("pov_role_"))
-            {
-                bool ok = false;
-                int idx = name.mid(QString("pov_role_").length()).toInt(&ok);
-                if (ok && idx >= 0 && idx < dev->povRole.count())
-                {
-                    int role = dev->povRole.at(idx);
-                    cb->blockSignals(true);
-                    cb->setCurrentIndex(role >= 0 ? role : 0);
-                    cb->blockSignals(false);
-                }
-            }
-        }
     }
-    
-    // Deactivate axis calibration mode toggle since we just updated properties
-    ui->pushButton_cal_axes->blockSignals(true);
-    ui->pushButton_cal_axes->setChecked(false);
-    ui->pushButton_cal_axes->blockSignals(false);
+    // Rebuild through the normal calibration-loading path so imported output
+    // ranges, button modes and role assignments update the controls and sender together.
+    on_comboBox_joysticopt_currentTextChanged(ui->comboBox_joysticopt->currentText());
+    ui->pushButton_cal_axes->setEnabled(true);
 
     QMessageBox::information(this, "Joystick Manager", "Calibration imported and applied successfully.");
 }
@@ -2324,7 +2258,7 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     // --- Message Type ---
     QComboBox *msgOpt = new QComboBox(form->parentWidget());
     msgOpt->installEventFilter(this);
-    msgOpt->addItems(enum_helpers::get_all_keys_list<JoystickRelaySettings::msg_opt>());
+    msgOpt->addItems({"Manual control (AUX capable)", "RC channels (telemetry)", "RC channels override"});
     msgOpt->setCurrentIndex((int)rs.msg_option);
     form->addRow("Message Type", msgOpt);
     msgOpt->setObjectName("msgCB");
@@ -2357,6 +2291,7 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
         for (int fi = 0; fi < fields.size(); ++fi) {
             QTreeWidgetItem *twItem = new QTreeWidgetItem(fieldTree);
             twItem->setText(0, fields[fi]);
+            if(fieldSettings.msg_option==JoystickRelaySettings::mavlink_manual_control)twItem->setToolTip(0,fields[fi]=="z" ? "Throttle: 0 to 1000" : fields[fi].startsWith("button") ? "Button bit: 0 released, 1 pressed" : "Axis or AUX channel: -1000 to 1000. Map a role or type a constant value.");
             
             QComboBox *roleCb = new QComboBox(fieldTree);
             roleCb->installEventFilter(this);
@@ -2463,7 +2398,8 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     extCb->setObjectName("extCB");
     extCb->setChecked(rs.enable_extensions);
     bool isManual = (rs.msg_option == JoystickRelaySettings::mavlink_manual_control);
-    form->addRow("Enable extensions", extCb);
+    extCb->setToolTip("Add AUX1–AUX6 (-1000 to 1000), extra axes and button bits to MANUAL_CONTROL. PX4 accepts AUX1–AUX6 directly; support for other extensions depends on firmware.");
+    form->addRow("AUX / extended inputs", extCb);
     form->setRowVisible(extCb, isManual);
     
     connect(extCb, &QCheckBox::toggled, this, [this, relayIdx, msgOpt, populateFields](bool on) {
@@ -2657,23 +2593,40 @@ void Joystick_manager::buildCommandDetailPanel(QFormLayout *form, int cmdIdx, re
     armForm->addRow("Force Disarm:", forceDisarmCb);
     armGroup->setContentLayout(armForm);
 
-    // // --- Mode Switching Options (Nested Collapsible Group) ---
-    // CollapsibleGroup *modeGroup = new CollapsibleGroup(form->parentWidget());
-    // modeGroup->setTitle("Mode Switching Options");
-    // modeGroup->setCollapsed(true); // Collapsed by default
-
-    // QVBoxLayout *modeLayout = new QVBoxLayout();
-    // modeLayout->setContentsMargins(10, 5, 10, 5);
-    
-    // QLabel *modeInfo = new QLabel("Flight modes are automatically triggered\nwhen assigned roles (e.g., MANUAL, AUTO_MISSION)\nare activated on any joystick.");
-    // modeInfo->setWordWrap(true);
-    // modeInfo->setStyleSheet("color: gray; font-style: italic;");
-    // modeLayout->addWidget(modeInfo);
-    // modeGroup->setContentLayout(modeLayout);
-
-    // Add the nested groups to the main form layout (spanning all columns)
     form->addRow(armGroup);
-    // form->addRow(modeGroup);
+    auto *modeGroup = new CollapsibleGroup(form->parentWidget());
+    modeGroup->setTitle("Flight Mode Mapping");
+    auto *modeForm = new QFormLayout;
+    auto *catalog = gm->commandModes(cmdIdx);
+    auto *status = new QLabel(modeGroup);status->setWordWrap(true);modeForm->addRow(status);
+    auto *refreshModes = new QPushButton("Refresh available modes",modeGroup);modeForm->addRow(refreshModes);
+    connect(refreshModes,&QPushButton::clicked,modeGroup,[gm,cmdIdx](){if(auto *m=gm->commandModes(cmdIdx))m->discover();});
+    for(int role:remote_control::manager::flightModeRoles()) {
+        auto *combo=new QComboBox(modeGroup);combo->setObjectName(QString("joystickModeRole%1").arg(role));
+        auto populate=[gm,cmdIdx,role,combo]() {
+            if(cmdIdx>=gm->commandCount())return;
+            const auto settings=gm->commandSettings(cmdIdx);
+            const QString selected=settings.setMode.modeKeys.value(role);
+            const QSignalBlocker blocker(combo);combo->clear();
+            combo->addItem("Automatic ("+remote_control::manager::modeRoleName(role)+")",QString());
+            if(auto *m=gm->commandModes(cmdIdx))for(const auto &mode:m->modes())
+                if(!(mode.properties & MAV_MODE_PROPERTY_NOT_USER_SELECTABLE))combo->addItem(FlightModeDiscovery::name(mode),FlightModeDiscovery::key(mode));
+            int index=combo->findData(selected);
+            if(index<0){combo->addItem("Unavailable: "+selected.section('/',2),selected);index=combo->count()-1;}
+            combo->setCurrentIndex(index);
+        };
+        populate();
+        connect(gm,&remote_control::manager::commandModesChanged,combo,[populate,uid=cmd.uid](const QString &id){if(id==uid)populate();},Qt::QueuedConnection);
+        connect(combo,QOverload<int>::of(&QComboBox::currentIndexChanged),combo,[gm,cmdIdx,role,combo](int){
+            if(cmdIdx>=gm->commandCount())return;auto settings=gm->commandSettings(cmdIdx);
+            settings.setMode.modeKeys[role]=combo->currentData().toString();gm->updateCommandSettings(cmdIdx,settings);
+        });
+        modeForm->addRow(remote_control::manager::modeRoleName(role)+" trigger",combo);
+    }
+    auto updateStatus=[gm,cmdIdx,status]() {if(auto *m=gm->commandModes(cmdIdx))status->setText(m->status().isEmpty()?"Modes reported by the selected vehicle. Automatic mappings match the trigger name; unavailable modes send no command.":m->status());};
+    connect(gm,&remote_control::manager::commandModesChanged,status,[updateStatus,uid=cmd.uid](const QString &id){if(id==uid)updateStatus();},Qt::QueuedConnection);
+    Q_UNUSED(catalog);updateStatus();modeGroup->setContentLayout(modeForm);modeGroup->setCollapsed(true);form->addRow(modeGroup);
+
 }
 
 void Joystick_manager::on_button_add_clicked()

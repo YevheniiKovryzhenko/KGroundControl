@@ -42,28 +42,8 @@
 #include <QDateTime>
 #include <QSet>
 #include <QUuid>
-
-// Explicit mapping matching PX4 v1.17.0 core architecture
-enum PX4_CUSTOM_MAIN_MODE {
-    PX4_CUSTOM_MAIN_MODE_MANUAL     = 1,
-    PX4_CUSTOM_MAIN_MODE_ALTCTL     = 2,
-    PX4_CUSTOM_MAIN_MODE_POSCTL     = 3,
-    PX4_CUSTOM_MAIN_MODE_AUTO       = 4,
-    PX4_CUSTOM_MAIN_MODE_ACRO       = 5,
-    PX4_CUSTOM_MAIN_MODE_OFFBOARD   = 6,
-    PX4_CUSTOM_MAIN_MODE_STABILIZED = 7
-};
-
-enum PX4_CUSTOM_SUB_MODE_AUTO {
-    PX4_CUSTOM_SUB_MODE_AUTO_READY    = 1,
-    PX4_CUSTOM_SUB_MODE_AUTO_TAKEOFF  = 2,
-    PX4_CUSTOM_SUB_MODE_AUTO_LOITER   = 3,
-    PX4_CUSTOM_SUB_MODE_AUTO_MISSION  = 4,
-    PX4_CUSTOM_SUB_MODE_AUTO_RTL      = 5,
-    PX4_CUSTOM_SUB_MODE_AUTO_LAND     = 6,
-    PX4_CUSTOM_SUB_MODE_AUTO_PRECLAND = 9
-};
-
+#include <cmath>
+#include <algorithm>
 
 void JoystickCommandSettings::ArmDisarmParams::save(QSettings &s) const {
     s.beginGroup("arm_disarm");
@@ -81,13 +61,14 @@ void JoystickCommandSettings::ArmDisarmParams::load(QSettings &s) {
 
 void JoystickCommandSettings::SetModeParams::save(QSettings &s) const {
     s.beginGroup("set_mode");
-    // Reserved for future use
+    s.remove("");
+    for (auto it = modeKeys.cbegin(); it != modeKeys.cend(); ++it) s.setValue(QString::number(it.key()), it.value());
     s.endGroup();
 }
 
 void JoystickCommandSettings::SetModeParams::load(QSettings &s) {
-    s.beginGroup("set_mode");
-    // Reserved for future use
+    modeKeys.clear(); s.beginGroup("set_mode");
+    for (const auto &key : s.childKeys()) { bool ok = false; const int role = key.toInt(&ok); if (ok) modeKeys[role] = s.value(key).toString(); }
     s.endGroup();
 }
 
@@ -220,31 +201,37 @@ namespace remote_control {
 
     // ---------------------------------------------------------------------------
     // Pack the current role values into a MAVLink message and return the raw bytes.
+    void JoystickRelayThread::updateFieldValues(const QVector<QString> &values) {
+        QMutexLocker locker(mutex);fieldValues=values;
+    }
+
     // fieldRoles is positionally indexed to the message fields exactly as the UI
     // builds them (populateFields in joystick_manager.cpp):
     //   mavlink_manual_control  : [x, y, z, r, button1..button16]  (0-based)
     //   mavlink_rc_channels /
     //   mavlink_rc_channels_overwrite : [chan1..chan8]
     // Values are taken directly from sharedRoleValues() — no re-mapping.
-    static QByteArray packJoystickMavlink(const JoystickRelaySettings& s,
+    QByteArray encodeJoystickControls(const JoystickRelaySettings& s,
                                         const QVector<int>& fieldRoles,
-                                        kgroundcontrol_settings kgc_settings)
+                                        kgroundcontrol_settings kgc_settings, const QVector<QString> &values)
     {
         // Returns the current role output for field fi, or 0.0 if unassigned.
         auto getVal = [&](int fi) -> qreal {
-            if (fi < 0 || fi >= fieldRoles.size()) return 0.0;
-            int role = fieldRoles[fi];
-            if (role <= 0) return 0.0;
+            if (fi < 0) return 0.0;
+            int role = fieldRoles.value(fi, 0);
+            if (role <= 0) { bool ok=false;const double value=values.value(fi).toDouble(&ok);return ok && std::isfinite(value) ? value : 0.0; }
             return sharedRoleValues().getValue(role);
         };
         // True when field fi has a role assigned.
         auto hasRole = [&](int fi) -> bool {
-            return fi >= 0 && fi < fieldRoles.size() && fieldRoles[fi] > 0;
+            if(fi < 0)return false;
+            if(fi < fieldRoles.size() && fieldRoles[fi]>0)return true;
+            bool ok=false;const double value=values.value(fi).toDouble(&ok);return ok && std::isfinite(value);
         };
         // For RC channel messages: UINT16_MAX means unassigned ("not available" / "ignore").
         auto getChan = [&](int fi) -> uint16_t {
             if (!hasRole(fi)) return UINT16_MAX;
-            return static_cast<uint16_t>(getVal(fi));
+            return static_cast<uint16_t>(std::clamp(getVal(fi), 0.0, 65535.0));
         };
 
         mavlink_message_t msg{};
@@ -260,11 +247,11 @@ namespace remote_control {
             //   36   : s  (pitch-only axis)
             //   37   : t  (roll-only axis)
             //   38-43: aux1..aux6
-            auto toI16 = [](qreal v) -> int16_t { return static_cast<int16_t>(v); };
-            int16_t x = toI16(getVal(0));
-            int16_t y = toI16(getVal(1));
-            int16_t z = toI16(getVal(2));
-            int16_t r = toI16(getVal(3));
+            auto toI16 = [](qreal v) -> int16_t { return static_cast<int16_t>(std::clamp(std::isfinite(v) ? v : 0.0, -1000.0, 1000.0)); };
+            int16_t x = hasRole(0) ? toI16(getVal(0)) : INT16_MAX;
+            int16_t y = hasRole(1) ? toI16(getVal(1)) : INT16_MAX;
+            int16_t z = hasRole(2) ? static_cast<int16_t>(std::clamp(getVal(2), 0.0, 1000.0)) : INT16_MAX;
+            int16_t r = hasRole(3) ? toI16(getVal(3)) : INT16_MAX;
             uint16_t buttons = 0;
             for (int b = 0; b < 16; ++b)
                 if (getVal(4 + b) > 0.5) buttons |= static_cast<uint16_t>(1u << b);
@@ -378,16 +365,18 @@ namespace remote_control {
                 // Pack and send MAVLink bytes to the configured port.
                 JoystickRelaySettings settingsCopy;
                 QVector<int> rolesCopy;
+                QVector<QString> valuesCopy;
                 uint8_t kgcSysidCopy;
                 kgroundcontrol_settings kgc_settings_copy; 
                 {
                     QMutexLocker lk(mutex);
                     settingsCopy  = relaySettings;
                     rolesCopy     = fieldRoles;
+                    valuesCopy    = fieldValues;
                     kgc_settings_copy  = kgroundcontrol_settings_;
                 }
                 if (!settingsCopy.Port_Name.isEmpty()) {
-                    QByteArray packed = packJoystickMavlink(settingsCopy, rolesCopy, kgc_settings_copy);
+                    QByteArray packed = encodeJoystickControls(settingsCopy, rolesCopy, kgc_settings_copy, valuesCopy);
                     if (!packed.isEmpty())
                         emit write_to_port(packed);
                 }
@@ -406,6 +395,7 @@ namespace remote_control {
                         if (fi >= 0 && fi < rolesCopy.size()) {
                             const int role = rolesCopy[fi];
                             if (role > 0) value = sharedRoleValues().getValue(role);
+                            else value = valuesCopy.value(fi).toDouble();
                         }
                         PlotSignalRegistry::instance().appendSample(id, t_ns, value);
                     }
@@ -486,7 +476,6 @@ namespace remote_control {
         connect(m, &channel::axis::joystick::manager::assigned_value_updated,
                 this, [this](int role, qreal val){ 
                     emit roleValueUpdated(role, val); 
-                    onRoleValueUpdated(role, val);
                 },
                 Qt::DirectConnection);
         // whenever a role is set or unset, update the role assignment list
@@ -501,7 +490,6 @@ namespace remote_control {
         connect(m, &channel::button::joystick::manager::assigned_value_updated,
                 this, [this](int role, qreal val){ 
                     emit roleValueUpdated(role, val); 
-                    onRoleValueUpdated(role, val);
                 },
                 Qt::DirectConnection);
         connect(m, &channel::button::joystick::manager::role_updated,
@@ -515,7 +503,6 @@ namespace remote_control {
         connect(m, &channel::pov::joystick::manager::assigned_value_updated,
                 this, [this](int role, qreal val){ 
                     emit roleValueUpdated(role, val); 
-                    onRoleValueUpdated(role, val);
                 },
                 Qt::DirectConnection);
         connect(m, &channel::pov::joystick::manager::role_updated,
@@ -553,7 +540,8 @@ namespace remote_control {
             (!m_connectionManager || m_connectionManager->is_enabled(s.Port_Name));
         bool sysOk  = m_availSysids.contains(s.sysid);
         bool compOk = m_availCompids.value(s.sysid).contains(s.compid);
-        return portOk && sysOk && compOk;
+        return portOk && sysOk && compOk &&
+            (!m_connectionManager || m_connectionManager->can_command(s.Port_Name, s.sysid, s.compid));
     }
 
     // rewireRelayPort: disconnect from old port, connect to current port if available.
@@ -809,6 +797,8 @@ namespace remote_control {
     {
         if (idx < 0 || idx >= m_relayFieldValues.size()) return;
         m_relayFieldValues[idx] = vals;
+        if(idx<m_relayThreads.size() && m_relayThreads[idx])m_relayThreads[idx]->updateFieldValues(vals);
+        saveRelays();
         emit relaySettingsChanged(idx);
     }
 
@@ -827,6 +817,7 @@ namespace remote_control {
         mutex->unlock();
         auto *th = new JoystickRelayThread(nullptr, &ts, settings, &kgs_settings_copy, roles);
         connect(this, &manager::kgroundcontrol_settings_updated, th, &JoystickRelayThread::update_kgroundcontrol_settings, Qt::DirectConnection);
+        th->updateFieldValues(vals);
         th->start();
 
         m_relayThreads.append(th);
@@ -990,6 +981,7 @@ namespace remote_control {
             connect(this, &manager::kgroundcontrol_settings_updated, th, &JoystickRelayThread::update_kgroundcontrol_settings, Qt::DirectConnection);
 
             delete ts; 
+            th->updateFieldValues(fieldVals);
             th->start();
 
             m_relayThreads.append(th);
@@ -1025,6 +1017,7 @@ namespace remote_control {
     void manager::removeCommand(int idx) {
         QMutexLocker locker(&m_commandMutex);
         if (idx < 0 || idx >= m_commandSettings.size()) return;
+        delete m_modeCatalogs.take(m_commandSettings[idx].uid);
         m_commandSettings.removeAt(idx);
         saveCommands();
         emit commandCountChanged();
@@ -1036,6 +1029,7 @@ namespace remote_control {
         m_commandSettings[idx] = s;
         saveCommands();
         applyCommandConnectability(idx);
+        commandModes(idx);
     }
 
     bool manager::isCommandConnectable(int idx) {
@@ -1045,12 +1039,14 @@ namespace remote_control {
             (!m_connectionManager || m_connectionManager->is_enabled(s.Port_Name));
         bool sysOk  = m_availSysids.contains(s.sysid);
         bool compOk = m_availCompids.value(s.sysid).contains(s.compid);
-        return portOk && sysOk && compOk;
+        return portOk && sysOk && compOk &&
+            (!m_connectionManager || m_connectionManager->can_command(s.Port_Name, s.sysid, s.compid));
     }
 
     void manager::applyCommandConnectability(int idx) {
         if (idx < 0 || idx >= m_commandSettings.size()) return;
         emit commandStateChanged(idx, isCommandConnectable(idx));
+        commandModes(idx);
     }
 
     // Helper to explicitly identify flight mode roles without relying on enum numerical order
@@ -1122,167 +1118,57 @@ namespace remote_control {
         }
     }
 
-    void manager::sendMavlinkMessage(const QString& portName, const mavlink_message_t& msg)
-    {
-        uint8_t buf[MAVLINK_MAX_PACKET_LEN];
-        unsigned len = mavlink_msg_to_send_buffer(buf, &msg);
-        QByteArray packed(reinterpret_cast<const char*>(buf), len);
-
-        if (!packed.isEmpty() && m_connectionManager) {
-            Generic_Port *port = nullptr;
-            if (m_connectionManager->get_port(portName, &port) && port) {
-                QMetaObject::invokeMethod(port, "write_to_port", Qt::QueuedConnection, Q_ARG(QByteArray, packed));
-            }
-        }
+    QList<int> manager::flightModeRoles() {
+        return {channel::enums::MANUAL,channel::enums::STABILIZED,channel::enums::ACRO,channel::enums::ALTITUDE,
+            channel::enums::POSITION,channel::enums::OFFBOARD,channel::enums::HOLD,channel::enums::MISSION,
+            channel::enums::TAKEOFF,channel::enums::LAND,channel::enums::RETURN_HOME};
     }
-
-    void manager::sendSetModeCommand(const JoystickCommandSettings& cmd, int role) 
-    {
+    QString manager::modeRoleName(int role) {
+        if (role == channel::enums::RETURN_HOME) return "Return";
+        const auto key = QMetaEnum::fromType<channel::enums::role>().valueToKey(role);
+        QString name = QString::fromLatin1(key ? key : "").toLower();
+        if (!name.isEmpty()) name[0] = name[0].toUpper();
+        return name;
+    }
+    FlightModeDiscovery *manager::commandModes(int idx) {
+        if (idx < 0 || idx >= m_commandSettings.size()) return nullptr;
+        const auto cmd = m_commandSettings[idx];
+        auto *catalog = m_modeCatalogs.value(cmd.uid);
+        if (!catalog) {
+            catalog = new FlightModeDiscovery(this); m_modeCatalogs.insert(cmd.uid, catalog);
+            connect(catalog, &FlightModeDiscovery::sendCommand, this, [this](QString port,uint8_t sys,uint8_t comp,uint16_t command,float p1,float p2,float p3) {
+                return emit modeRequest(port,sys,static_cast<mavlink_enums::mavlink_component_id>(comp),command,p1,p2,p3);
+            });
+            connect(catalog, &FlightModeDiscovery::changed, this, [this, uid=cmd.uid]() { emit commandModesChanged(uid); });
+        }
+        catalog->setTarget(cmd.Port_Name,m_connectionManager ? m_connectionManager->port_id(cmd.Port_Name) : 0,
+            cmd.sysid,static_cast<uint8_t>(cmd.compid),cmd.enabled && isCommandConnectable(idx));
+        return catalog;
+    }
+    void manager::observeVehicle(quint64 connection, const mavlink_message_t &message) {
+        if(message.msgid!=MAVLINK_MSG_ID_HEARTBEAT && message.msgid!=MAVLINK_MSG_ID_AVAILABLE_MODES &&
+            message.msgid!=MAVLINK_MSG_ID_CURRENT_MODE && message.msgid!=MAVLINK_MSG_ID_AVAILABLE_MODES_MONITOR)return;
+        for (int i=0;i<m_commandSettings.size();++i) if (auto *catalog=commandModes(i)) catalog->observe(connection,message);
+    }
+    void manager::sendSetModeCommand(const JoystickCommandSettings& cmd, int role) {
         if (!cmd.enabled) return;
-
-        mavlink_message_t msg;
-        bool isActionCommand = false;
-
-        // Pathway A Registers: Dynamic Navigation Actions (COMMAND_LONG)
-        uint16_t actionCommandId = 0;
-        float param1 = 0.0f;
-        float param7 = 0.0f;
-
-        // Pathway B Registers: Steady-State Custom Modes (SET_MODE Payload)
-        uint32_t mainMode = 0;
-        uint32_t subMode = 0;
-
-        switch (role) {
-            // ==========================================
-            // 1. Dynamic Action Command Mapping
-            // ==========================================
-            case channel::enums::TAKEOFF:
-                isActionCommand = true;
-                actionCommandId = MAV_CMD_NAV_TAKEOFF;
-                param1 = 0.0f; // Minimum pitch (0 for standard VTOL/Multirotors)
-                param7 = 2.5f; // Safe default takeoff target climb altitude in meters
-                break;
-
-            case channel::enums::LAND:
-                isActionCommand = true;
-                actionCommandId = MAV_CMD_NAV_LAND;
-                break;
-
-            case channel::enums::RETURN_HOME:
-                isActionCommand = true;
-                actionCommandId = MAV_CMD_NAV_RETURN_TO_LAUNCH;
-                break;
-
-            // ==========================================
-            // 2. Steady Flight Mode Mapping
-            // ==========================================
-            case channel::enums::MANUAL:      
-                mainMode = PX4_CUSTOM_MAIN_MODE_MANUAL; 
-                break;
-            case channel::enums::STABILIZED:  
-                mainMode = PX4_CUSTOM_MAIN_MODE_STABILIZED; 
-                break;
-            case channel::enums::ACRO:        
-                mainMode = PX4_CUSTOM_MAIN_MODE_ACRO; 
-                break;
-            case channel::enums::ALTITUDE:    
-                mainMode = PX4_CUSTOM_MAIN_MODE_ALTCTL; 
-                break;
-            case channel::enums::POSITION:    
-                mainMode = PX4_CUSTOM_MAIN_MODE_POSCTL; 
-                break;
-            case channel::enums::OFFBOARD:    
-                mainMode = PX4_CUSTOM_MAIN_MODE_OFFBOARD; 
-                break;
-            
-            case channel::enums::HOLD:    
-                mainMode = PX4_CUSTOM_MAIN_MODE_AUTO; 
-                subMode  = PX4_CUSTOM_SUB_MODE_AUTO_LOITER; 
-                break;
-            case channel::enums::MISSION:   
-                mainMode = PX4_CUSTOM_MAIN_MODE_AUTO; 
-                subMode  = PX4_CUSTOM_SUB_MODE_AUTO_MISSION; 
-                break;
-                
-            default: 
-                return; // Safety guard: skip axes, arm, or AUX pass-through channels safely
+        int index=-1;for(int i=0;i<m_commandSettings.size();++i)if(m_commandSettings[i].uid==cmd.uid){index=i;break;}
+        auto *catalog=commandModes(index);if(!catalog)return;
+        const QString selected=cmd.setMode.modeKeys.value(role);
+        for(const auto &mode:catalog->modes()) {
+            if(mode.properties & MAV_MODE_PROPERTY_NOT_USER_SELECTABLE)continue;
+            const QString name=FlightModeDiscovery::name(mode);
+            const bool automatic = selected.isEmpty() && (name.compare(modeRoleName(role),Qt::CaseInsensitive)==0 ||
+                (role==channel::enums::RETURN_HOME && mode.standard_mode==MAV_STANDARD_MODE_SAFE_RECOVERY));
+            if(automatic || FlightModeDiscovery::key(mode)==selected){catalog->select(mode);return;}
         }
-
-        // Pack the appropriate MAVLink packet context based on the mode type
-        {
-            QMutexLocker locker(mutex);
-            if (isActionCommand) {
-                // Send dynamic navigation triggers through the action protocol block
-                mavlink_msg_command_long_pack(
-                    kgroundcontrol_settings_.sysid,                             
-                    static_cast<uint8_t>(kgroundcontrol_settings_.compid),      
-                    &msg,
-                    cmd.sysid,                            
-                    static_cast<uint8_t>(cmd.compid),                           
-                    actionCommandId,                                        
-                    0,                                    
-                    param1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, param7
-                );
-            } else {
-                // Apply bit-shifting to package custom modes for PX4's internal state machine
-                uint32_t customModeValue = (mainMode << 16) | (subMode << 24);
-                uint8_t baseModeValue = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED; // Evaluates to 1
-                
-                // Pack using standard message ID 11 (SET_MODE)
-                mavlink_msg_set_mode_pack(
-                    kgroundcontrol_settings_.sysid,
-                    static_cast<uint8_t>(kgroundcontrol_settings_.compid),
-                    &msg,
-                    cmd.sysid,
-                    baseModeValue,
-                    customModeValue
-                );
-            }
-        }        
-
-        sendMavlinkMessage(cmd.Port_Name, msg);
     }
-
-    void manager::sendArmDisarmCommand(const JoystickCommandSettings& cmd, bool active) 
-    {
-        if (!cmd.enabled) return;
-
-        mavlink_message_t msg;
-        {
-            QMutexLocker locker(mutex);
-            
-            float armState   = active ? 1.0f : 0.0f;
-            float forceCheck = active ? (cmd.armDisarm.forceArm ? 21196.0f : 0.0f) 
-                                    : (cmd.armDisarm.forceDisarm ? 21196.0f : 0.0f);
-
-            mavlink_msg_command_long_pack(
-                kgroundcontrol_settings_.sysid, kgroundcontrol_settings_.compid, &msg,
-                cmd.sysid, static_cast<uint8_t>(cmd.compid),
-                MAV_CMD_COMPONENT_ARM_DISARM, 0,
-                armState, forceCheck, 0, 0, 0, 0, 0);
-        }
-
-        sendMavlinkMessage(cmd.Port_Name, msg);
+    void manager::sendArmDisarmCommand(const JoystickCommandSettings& cmd, bool active) {
+        if(cmd.enabled) emit armRequest(cmd.Port_Name,cmd.sysid,cmd.compid,active,active?cmd.armDisarm.forceArm:cmd.armDisarm.forceDisarm);
     }
-
-    void manager::sendFlightTerminationCommand(const JoystickCommandSettings& cmd) 
-    {
-        if (!cmd.enabled) return;
-
-        mavlink_message_t msg;
-        {
-            QMutexLocker locker(mutex);
-            mavlink_msg_command_long_pack(
-                kgroundcontrol_settings_.sysid, kgroundcontrol_settings_.compid, &msg,
-                cmd.sysid, static_cast<uint8_t>(cmd.compid),
-                MAV_CMD_DO_FLIGHTTERMINATION, 0,
-                1.0f, // Always 1.0 to forcefully execute the trigger
-                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-        }
-
-        sendMavlinkMessage(cmd.Port_Name, msg);
+    void manager::sendFlightTerminationCommand(const JoystickCommandSettings& cmd) {
+        if(cmd.enabled) emit terminationRequest(cmd.Port_Name,cmd.sysid,cmd.compid);
     }
-
 
     void manager::saveCommands() {
         QSettings s;
@@ -1803,6 +1689,7 @@ namespace remote_control {
     manager::manager(QObject* parent, generic_thread_settings *new_settings, kgroundcontrol_settings *kground_control_settings_in)
         : generic_thread(parent, new_settings)
     {
+        connect(this, &manager::roleValueUpdated, this, &manager::onRoleValueUpdated, Qt::QueuedConnection);
         // register globally so UI can attach
         set_global_manager(this);
 
@@ -1831,6 +1718,34 @@ namespace remote_control {
     {
         QJoysticks *js = QJoysticks::getInstance();
         return js ? js->count() : 0;
+    }
+
+    void manager::applyDeviceCalibration(const QString &hardwareId)
+    {
+        auto *joysticks = QJoysticks::getInstance();
+        for (const auto *device : joysticks->inputDevices()) {
+            if (device->hardwareId != hardwareId) continue;
+            for (auto *axis : m_axisManagers) {
+                if (axis->joystick_id() != device->id || axis->axis_id() >= device->axisCalibration.size()) continue;
+                const auto &calibration = device->axisCalibration[axis->axis_id()];
+                axis->set_calibration_values(calibration.raw_min, calibration.raw_max, calibration.invert);
+                axis->set_output_values(calibration.output_min, calibration.output_max, calibration.output_deadzone);
+                if (calibration.mapped_role > 0) axis->set_role(calibration.mapped_role);
+                else axis->unset_role(axis->role());
+            }
+            for (auto *button : m_buttonManagers) {
+                if (button->joystick_id() != device->id || button->button_id() >= device->buttonCalibration.size()) continue;
+                const auto &calibration = device->buttonCalibration[button->button_id()];
+                if (button->output_min() != calibration.output_min || button->output_max() != calibration.output_max)
+                    button->set_output_values(calibration.output_min, calibration.output_max);
+                if (button->mode() != calibration.mode) button->set_mode(calibration.mode);
+                if (button->cyclic_step() != calibration.cyclic_step || button->cyclic_initial() != calibration.cyclic_initial)
+                    button->set_cyclic_params(calibration.cyclic_step, calibration.cyclic_initial);
+                const int role = device->buttonRole.value(button->button_id(), -1);
+                if (role > 0) button->set_role(role);
+                else button->unset_role(button->role());
+            }
+        }
     }
 
     void manager::run(void)

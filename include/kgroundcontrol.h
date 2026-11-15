@@ -53,6 +53,7 @@ class QWidget;
 class QCheckBox;
 class QLineEdit;
 class QPushButton;
+class QSpinBox;
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -184,6 +185,7 @@ private:
     QCheckBox* logging_enable_checkbox_ = nullptr;
     QLineEdit* log_directory_display_ = nullptr;
     QPushButton* log_directory_change_button_ = nullptr;
+    QSpinBox* vehicle_report_history_limit_ = nullptr;
 
     mavlink_manager* mavlink_manager_ = nullptr;
     // no persistent plotting manager; each click spawns a new window

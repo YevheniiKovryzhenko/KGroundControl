@@ -251,6 +251,7 @@ public:
 
     // Plotting buffer (seconds)
     double plot_buffer_duration_sec = 60.0;
+    int vehicle_report_history_limit = 1000;
     
     // Auto-update preferences
     bool check_updates_on_startup = true;

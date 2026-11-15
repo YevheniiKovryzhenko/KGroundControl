@@ -75,6 +75,7 @@
 #include <QPushButton>
 #include <QProgressBar>
 #include <QFileDialog>
+#include <QSpinBox>
 
 // Ensure APP_VERSION is available for update checks
 #ifndef APP_VERSION
@@ -115,8 +116,14 @@ KGroundControl::KGroundControl(QWidget *parent)
 
     settings_mutex_ = new QMutex;
     mavlink_manager_ = new mavlink_manager(this);
+    mavlink_manager_->update_kgroundcontrol_settings(&settings);
+    connect(this, &KGroundControl::settings_updated, mavlink_manager_, &mavlink_manager::update_kgroundcontrol_settings);
     connect(mavlink_manager_, &mavlink_manager::get_kgroundcontrol_settings, this, &KGroundControl::get_settings);
     connection_manager_ = new connection_manager(this);
+    connect(mavlink_manager_, &mavlink_manager::report_request, connection_manager_, &connection_manager::write_report_request);
+    connect(mavlink_manager_, &mavlink_manager::connection_id, connection_manager_, &connection_manager::port_id);
+    connect(mavlink_manager_, &mavlink_manager::write_message, connection_manager_, &connection_manager::write_mavlink_msg_2port);
+    connect(mavlink_manager_, &mavlink_manager::target_available, connection_manager_, &connection_manager::can_command);
     setup_connection_controls();
     connect(connection_manager_, &connection_manager::connection_info_updated, this,
             [this](quint64) { update_port_status_txt(); });
@@ -159,6 +166,15 @@ KGroundControl::KGroundControl(QWidget *parent)
     // Provide the connection manager so the backend can wire relay thread
     // write_to_port signals directly to Generic_Port objects as ports appear.
     remote_control_manager_->setConnectionManager(connection_manager_);
+    connect(remote_control_manager_, &remote_control::manager::armRequest, mavlink_manager_, &mavlink_manager::toggle_arm_state);
+    connect(remote_control_manager_, &remote_control::manager::modeRequest, mavlink_manager_, &mavlink_manager::send_mode_command);
+    connect(remote_control_manager_, &remote_control::manager::terminationRequest, mavlink_manager_, &mavlink_manager::terminate_flight);
+    connect(mavlink_manager_, &mavlink_manager::source_message, remote_control_manager_, &remote_control::manager::observeVehicle);
+
+    connect(mavlink_manager_, &mavlink_manager::source_endpoints_changed, this, [this]() {
+        const auto ports = connection_manager_->get_names();
+        remote_control_manager_->onPortsUpdated(QStringList(ports.begin(), ports.end()));
+    });
 
     // Seed KGC system ID into remote control manager (and update it whenever settings change).
     // connect(remote_control_manager_, &remote_control::manager::get_kgroundcontrol_settings, this, &KGroundControl::get_settings);
@@ -491,6 +507,10 @@ void KGroundControl::load_settings(void)
     qsettings.endGroup();
 
     settings.load(qsettings);
+    if (vehicle_report_history_limit_) {
+        const QSignalBlocker blocker(vehicle_report_history_limit_);
+        vehicle_report_history_limit_->setValue(settings.vehicle_report_history_limit);
+    }
     
     // Restore UI state from settings
     ui->chk_auto_update->setChecked(settings.check_updates_on_startup);
@@ -848,18 +868,24 @@ void KGroundControl::on_btn_mavlink_inspector_clicked()
 {
 
     MavlinkInspector* mavlink_inpector_ = new MavlinkInspector(); //don't set parent so the window can be below the main one
+    mavlink_inpector_->set_report_store(mavlink_manager_->report_store());
     mavlink_inpector_->setAttribute(Qt::WidgetAttribute::WA_DeleteOnClose, true); //this will do cleanup automatically on closure of its window
     connect(this, &KGroundControl::about2close, mavlink_inpector_, &MavlinkInspector::close, Qt::DirectConnection);
     mavlink_inpector_->show();
 
     connect(mavlink_manager_, &mavlink_manager::updated, mavlink_inpector_, &MavlinkInspector::process_new_msg, Qt::DirectConnection);
     //connect(mavlink_manager_, &mavlink_manager::updated, mavlink_inpector_, &MavlinkInspector::create_new_slot_btn_display, Qt::QueuedConnection);
-    connect(mavlink_manager_, &mavlink_manager::write_message, connection_manager_, &connection_manager::write_mavlink_msg_2port, Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
 
     connect(mavlink_inpector_, &MavlinkInspector::request_get_msg, mavlink_manager_, &mavlink_manager::get_msg, Qt::DirectConnection);
     connect(mavlink_inpector_, &MavlinkInspector::request_debug_arrays, mavlink_manager_, &mavlink_manager::get_debug_arrays, Qt::DirectConnection);
     connect(mavlink_inpector_, &MavlinkInspector::clear_mav_manager, mavlink_manager_, &mavlink_manager::clear);
     connect(mavlink_inpector_, &MavlinkInspector::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
+    connect(mavlink_inpector_, &MavlinkInspector::target_available, connection_manager_, &connection_manager::can_command);
+    connect(mavlink_inpector_, &MavlinkInspector::connection_id, connection_manager_, &connection_manager::port_id);
+    connect(mavlink_inpector_, &MavlinkInspector::connection_name, connection_manager_, &connection_manager::port_name);
+    connect(mavlink_inpector_, &MavlinkInspector::send_mode_command, mavlink_manager_, &mavlink_manager::send_mode_command);
+    connect(mavlink_manager_, &mavlink_manager::source_message, mavlink_inpector_, &MavlinkInspector::observe_source_message);
+    connect(mavlink_manager_, &mavlink_manager::source_endpoints_changed, mavlink_inpector_, &MavlinkInspector::on_btn_refresh_port_names_clicked);
     connect(mavlink_inpector_, &MavlinkInspector::toggle_arm_state, mavlink_manager_, &mavlink_manager::toggle_arm_state);
     //connect(mavlink_inpector_, &MavlinkInspector::get_heartbeat, mavlink_manager_, &mavlink_manager::get_heartbeat, Qt::DirectConnection);
 
@@ -885,6 +911,7 @@ void KGroundControl::on_btn_settings_confirm_clicked()
     settings.font_point_size = ui->font_size_combo->currentText().toInt();
     if (ui->spin_plot_buffer)
         settings.plot_buffer_duration_sec = ui->spin_plot_buffer->value();
+    if (vehicle_report_history_limit_) settings.vehicle_report_history_limit = vehicle_report_history_limit_->value();
     settings.check_updates_on_startup = ui->chk_auto_update->isChecked();
 #ifdef Q_OS_LINUX
     settings.auto_install_on_startup = ui->chk_auto_install->isChecked();
@@ -958,6 +985,10 @@ void KGroundControl::on_btn_settings_reset_now_clicked()
 
     // Reset in-memory app settings to defaults
     settings = kgroundcontrol_settings{};
+    if (vehicle_report_history_limit_) {
+        const QSignalBlocker blocker(vehicle_report_history_limit_);
+        vehicle_report_history_limit_->setValue(settings.vehicle_report_history_limit);
+    }
     settings.mavlink_logging_directory = log_manager::default_log_directory();
     log_manager::instance().apply_settings(settings);
     emit settings_updated(&settings);
@@ -1359,6 +1390,18 @@ void KGroundControl::setupSettingsGroups()
     uiLayout->addWidget(ui->font_size_combo, 1, 1);
     uiLayout->addWidget(plotBufferLabel, 2, 0);
     uiLayout->addWidget(ui->spin_plot_buffer, 2, 1);
+    vehicle_report_history_limit_ = new QSpinBox(this);
+    vehicle_report_history_limit_->setObjectName("vehicleReportHistoryLimit");
+    vehicle_report_history_limit_->setRange(1, 10000);
+    vehicle_report_history_limit_->setValue(settings.vehicle_report_history_limit);
+    vehicle_report_history_limit_->setToolTip("Maximum vehicle reports retained for this session across all vehicles and inspector windows. Oldest reports are removed first.");
+    uiLayout->addWidget(new QLabel("Vehicle Report History Limit:"), 3, 0);
+    uiLayout->addWidget(vehicle_report_history_limit_, 3, 1);
+    connect(vehicle_report_history_limit_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int limit) {
+        { QMutexLocker locker(settings_mutex_); settings.vehicle_report_history_limit = limit; }
+        if (mavlink_manager_) mavlink_manager_->report_store()->configure(limit, settings.sysid, settings.compid);
+        QSettings saved; saved.setValue("kgroundcontrol/vehicle_report_history_limit", limit);
+    });
     uiLayout->setColumnStretch(0, 0);
     uiLayout->setColumnStretch(1, 1);
     ui->group_user_interface->setTitle("User Interface");
