@@ -821,7 +821,7 @@ void KGroundControl::on_btn_add_comm_clicked()
     ui->stackedWidget_main->setCurrentIndex(2);
     editing_connection_id_ = 0;
     if (auto *hint = findChild<QLabel *>("udpPresetHint"))
-        hint->setText("Remote is where KGC sends data. Listen is where KGC receives data. An enabled UDP socket does not confirm that the peer is reachable.");
+        hint->setText("Remote is where KGC sends data. Listen is where KGC receives data.");
     for (auto *button : findChildren<QPushButton *>())
         if (button->property("udpPreset").toBool()) button->setEnabled(true);
     ui->txt_port_name->setEnabled(true);
@@ -1106,11 +1106,9 @@ void KGroundControl::update_port_status_txt(void)
             details += field("Transport", "UDP");
             const QString bound = port && connection_manager_->is_enabled(name)
                 ? port->property("boundAddress").toString() : QString();
-            details += field("Listen address", settings.local_address.get_QString());
-            details += field("Listen port", QString::number(settings.local_port));
-            if (!bound.isEmpty() && bound != settings.local_address.get_QString())
-                details += field("Bound address", bound);
-            details += field("Send to", settings.host_address.get_QString() + ":" + QString::number(settings.host_port));
+            const QString listenAddress = bound.isEmpty() ? settings.local_address.get_QString() : bound;
+            details += field("Listen", listenAddress + ":" + QString::number(settings.local_port));
+            details += field("Remote", settings.host_address.get_QString() + ":" + QString::number(settings.host_port));
         } else {
             serial_settings settings;
             connection_manager_->get_port_settings(name, &settings);
@@ -1167,23 +1165,18 @@ void KGroundControl::setup_connection_controls()
         connection_manager_->set_enabled(connection_manager_->port_name(item->data(Qt::UserRole).toULongLong()), item->checkState() == Qt::Checked);
     });
     auto *presets = new QHBoxLayout;
-    auto *hint = new QLabel("Remote = destination. Local = address/port KGC listens on.", this);
+    auto *hint = new QLabel("Remote is where KGC sends data. Listen is where KGC receives data.", this);
     hint->setObjectName("udpPresetHint");
     hint->setWordWrap(true);
     ui->verticalLayout_4->insertLayout(0, presets);
     ui->verticalLayout_4->insertWidget(1, hint);
-    const auto preset = [this, presets, hint](const QString &title, int remotePort, int localPort, bool wsl) {
+    const auto preset = [this, presets](const QString &title, int remotePort, int localPort, bool wsl) {
         auto *button = new QPushButton(title, this);
         button->setProperty("udpPreset", true);
         presets->addWidget(button);
-        connect(button, &QPushButton::clicked, this, [this, remotePort, localPort, wsl, hint]() {
+        connect(button, &QPushButton::clicked, this, [this, remotePort, localPort, wsl]() {
             if (!ui->btn_c2t_udp->isEnabled() && !ui->btn_c2t_udp->isChecked()) return;
             ui->btn_c2t_udp->setChecked(true);
-            hint->setText(wsl
-                ? "WSL: send to its IPv4 address on 18570. Configure PX4 broadcasting or its destination as the Windows host IP. Check the firewall. Ports are for instance 0."
-                : remotePort == 18570
-                    ? "PX4 instance 0: KGC listens on 14550 and sends to 18570. This GCS port can also receive forwarded telemetry from KGC."
-                    : "QGC: KGC sends to 127.0.0.1:14550. Configure QGC forwarding to 127.0.0.1:14551 for return traffic.");
             ui->cmbx_local_address->setCurrentText("0.0.0.0");
             ui->cmbx_host_address->setCurrentText(wsl ? "" : "127.0.0.1");
             ui->txt_host_port->setText(QString::number(remotePort));
@@ -1222,7 +1215,7 @@ void KGroundControl::setup_connection_controls()
     preset("QGC", 14550, 14551, false)->setToolTip("Send to QGroundControl on localhost:14550. Configure QGC forwarding to KGC port 14551 for return traffic.");
     preset("PX4 SITL - localhost", 18570, 14550, false)->setToolTip("PX4 instance 0 GCS link. KGC listens on 14550 and sends to PX4 on 18570.");
 #ifdef Q_OS_WIN
-    preset("PX4 SITL - WSL", 18570, 14550, true)->setToolTip("Enter the WSL IPv4 address. Enable PX4 broadcasting or configure PX4 to send to the Windows host address. Instance 0 defaults.");
+    preset("PX4 SITL - WSL", 18570, 14550, true)->setToolTip("Remote address is Ubuntu's IPv4 address shown by hostname -I inside WSL, not the Windows host's vEthernet (WSL) adapter address. KGC listens on 14550 and sends to PX4 on 18570 (instance 0). Enable PX4 broadcasting or configure PX4 to send to the Windows host address.");
 #endif
 }
 
