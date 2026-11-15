@@ -1170,8 +1170,8 @@ void KGroundControl::setup_connection_controls()
     auto *hint = new QLabel("Remote = destination. Local = address/port KGC listens on.", this);
     hint->setObjectName("udpPresetHint");
     hint->setWordWrap(true);
-    ui->verticalLayout_3->insertLayout(1, presets);
-    ui->verticalLayout_3->insertWidget(2, hint);
+    ui->verticalLayout_4->insertLayout(0, presets);
+    ui->verticalLayout_4->insertWidget(1, hint);
     const auto preset = [this, presets, hint](const QString &title, int remotePort, int localPort, bool wsl) {
         auto *button = new QPushButton(title, this);
         button->setProperty("udpPreset", true);
