@@ -9,6 +9,8 @@
 #include "mavlink_communication/vehicle_reports.h"
 
 class CollapsibleGroup;
+// Filters the shared history for one system and component. Refreshes are
+// coalesced so bursts of vehicle events do not repeatedly rebuild the tree.
 class VehicleReportsView : public QWidget
 {
     Q_OBJECT
@@ -16,9 +18,15 @@ public:
     explicit VehicleReportsView(QWidget *parent = nullptr);
     void setStore(VehicleReportStore *store);
     void setTarget(int system, int component);
-    void setLinkNameResolver(std::function<QString(quint64)> resolver) { linkName_ = std::move(resolver); changed(); }
+    void setLinkNameResolver(std::function<QString(quint64)> resolver)
+    {
+        linkName_ = std::move(resolver);
+        changed();
+    }
+
 protected:
     void changeEvent(QEvent *event) override;
+
 private:
     void refresh();
     void changed();

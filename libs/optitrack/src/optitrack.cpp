@@ -33,6 +33,7 @@
  ****************************************************************************/
 
 #include <optitrack.hpp>
+#include <QThread>
 
 #include <QErrorMessage>
 #include <QByteArray>
@@ -84,17 +85,15 @@ mocap_optitrack::~mocap_optitrack()
 
 void mocap_optitrack::read_port(void)
 {
-    mutex->lock();
-    // Drain all pending datagrams to minimize socket-level buffering
-    while (Port->hasPendingDatagrams()) {
-        QNetworkDatagram datagram = Port->receiveDatagram();
-        QByteArray new_data = datagram.data();
-        qDebug() << "[read_port] datagram from" << datagram.senderAddress().toString()
-                 << ":" << datagram.senderPort()
-                 << "size =" << new_data.size();
-        bytearray.append(new_data);
+    while (Port->hasPendingDatagrams() && !QThread::currentThread()->isInterruptionRequested()) {
+        const auto datagram = Port->receiveDatagram();
+        if (!datagram.isValid()) return;
+        {
+            QMutexLocker lock(mutex);
+            bytearray.append(datagram.data());
+        }
+        emit data_available();
     }
-    mutex->unlock();
 }
 
 bool mocap_optitrack::read_message(QVector<optitrack_message_t> &msg_out)
@@ -246,7 +245,7 @@ bool mocap_optitrack::create_optitrack_data_socket(\
         delete Port;
         Port = nullptr;
     }
-    Port = new QUdpSocket();
+    Port = new QUdpSocket(this);
 
     if (!Port->bind(QHostAddress(local_address), local_port, QUdpSocket::ShareAddress))
     {

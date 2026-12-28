@@ -90,59 +90,18 @@ bool UDP_Port::toggle_heartbeat_emited(bool val)
 // ------------------------------------------------------------------------------
 void UDP_Port::read_port(void)
 {
-    while (Port && Port->hasPendingDatagrams()) {
-        const QNetworkDatagram datagram = Port->receiveDatagram();
-        if (!datagram.isValid()) break;
-        QByteArray new_data = datagram.data();
-        {
-            QMutexLocker locker(mutex);
-            bytearray.append(new_data);
-        }
-        emit ready_to_forward_new_data(new_data);
+    if (!Port->isOpen()) return;
+    // Yield to control writes and shutdown even under continuous UDP input.
+    for (int i = 0; i < 64 && Port->hasPendingDatagrams(); ++i) {
+        const auto datagram = Port->receiveDatagram();
+        if (!datagram.isValid()) return;
+        const auto bytes = datagram.data();
+        emit ready_to_forward_new_data(bytes);
+        emit bytes_received(bytes);
     }
+    if (Port->hasPendingDatagrams())
+        QMetaObject::invokeMethod(this, &UDP_Port::read_port, Qt::QueuedConnection);
 }
-// ------------------------------------------------------------------------------
-//   Read from Internal Buffer and Parse MAVLINK message
-// ------------------------------------------------------------------------------
-bool UDP_Port::read_message(void* message, int mavlink_channel_)
-{
-    Q_UNUSED(mavlink_channel_);
-    bool msgReceived = false;
-    mavlink_status_t status{};
-
-    mutex->lock();
-    if (bytearray.size() > 0)
-    {
-        // --------------------------------------------------------------------------
-        //   PARSE MESSAGE
-        // --------------------------------------------------------------------------
-        int i;
-        for (i = 0; i < bytearray.size(); i++)
-        {
-            // the parsing
-            msgReceived = static_cast<bool>(mavlink_frame_char_buffer(&parser_message_, &parser_status_, bytearray[i], static_cast<mavlink_message_t*>(message), &status) == MAVLINK_FRAMING_OK);
-            if (msgReceived) break;
-        }
-        if (msgReceived) bytearray.remove(0, i + 1);
-        else bytearray.clear();
-    }
-    lastStatus = status;
-    mutex->unlock();
-
-    if (msgReceived && status.packet_rx_drop_count > 0)
-    {
-        qDebug() << "ERROR: DROPPED " + QString::number(status.packet_rx_drop_count) + "PACKETS\n";
-    }
-
-    if (msgReceived)
-    {
-        log_manager::instance().log_incoming_message(logical_name(), *static_cast<mavlink_message_t*>(message));
-    }
-
-    // Done!
-    return msgReceived;
-}
-
 
 // ------------------------------------------------------------------------------
 //   Write to UDP
@@ -192,9 +151,6 @@ int UDP_Port::write_to_port(QByteArray message)
 char UDP_Port::start(void)
 {
     exiting = false;
-    bytearray.clear();
-    parser_message_ = {};
-    parser_status_ = {};
 
     // --------------------------------------------------------------------------
     //   SETUP PORT AND OPEN PORT
@@ -244,8 +200,7 @@ char UDP_Port::start(void)
     // --------------------------------------------------------------------------
     //   CONNECTED!
     // --------------------------------------------------------------------------
-    lastStatus.packet_rx_drop_count = 0;
-    connect(Port, &QUdpSocket::readyRead, this, &UDP_Port::read_port);
+    connect(Port, &QUdpSocket::readyRead, this, &UDP_Port::read_port, Qt::DirectConnection);
     return 0;
 
 }

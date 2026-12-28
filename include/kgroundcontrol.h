@@ -42,18 +42,13 @@
 #include "mavlink_communication/mavlink_inspector.h"
 #include "hardware_io/joystick_manager.h"
 #include "plot/plotting_manager.h"
-#include "update_manager.h"
+#include "updates/update_manager.h"
 #include "mavlink_communication/remote_control_manager.h"
 
 // Forward declarations
 class QDialog;
-class QProgressBar;
 class QLabel;
 class QWidget;
-class QCheckBox;
-class QLineEdit;
-class QPushButton;
-class QSpinBox;
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -128,7 +123,6 @@ private slots:
 
     void closeEvent(QCloseEvent *event);
 
-    void on_btn_settings_confirm_clicked();
 
     void on_btn_settings_go_back_clicked();
 
@@ -140,7 +134,6 @@ private slots:
 
     void on_btn_mocap_clicked();
 
-    void on_btn_relay_clicked();
 
 
     void mocap_closed(void);
@@ -152,8 +145,6 @@ private slots:
 
     void on_btn_check_updates_clicked();
     void on_btn_reinstall_clicked();
-    void on_chk_auto_update_toggled(bool checked);
-    void on_chk_auto_install_toggled(bool checked);
 
     // Update manager slots
     void onUpdateAvailable(const QString &version, const QString &changelog);
@@ -167,6 +158,7 @@ private:
     quint64 editing_connection_id_ = 0;
     void edit_connection();
     void setup_connection_controls();
+    void set_connection_editor(bool editing);
     Ui::KGroundControl *ui;
     QMutex *settings_mutex_ = nullptr;
     kgroundcontrol_settings settings;
@@ -182,20 +174,20 @@ private:
     connection_manager* connection_manager_ = nullptr;
     remote_control::manager* remote_control_manager_ = nullptr;
 
-    QCheckBox* logging_enable_checkbox_ = nullptr;
-    QLineEdit* log_directory_display_ = nullptr;
-    QPushButton* log_directory_change_button_ = nullptr;
-    QSpinBox* vehicle_report_history_limit_ = nullptr;
-
     mavlink_manager* mavlink_manager_ = nullptr;
     // no persistent plotting manager; each click spawns a new window
     // system_status_thread* systhread_ = nullptr;
     // mocap_thread* mocap_thread_ = nullptr;
 
-    void update_port_status_txt(void);
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void refresh_connection_details(void);
+    void refresh_relay_targets();
+    void apply_relay_target(QListWidgetItem *item);
     void save_settings(void);
     void load_settings(void);
     void updateAllWidgetsFont(QWidget* parent, const QFont& font);
-    void setupSettingsGroups(void);
+    void setupSettingsGroups();
+    void applySettingsFont();
+    void populateSettings();
 };
 #endif // KGROUNDCONTROL_H

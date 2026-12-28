@@ -36,7 +36,8 @@
           <height>263</height>
          </rect>
         </property>
-        <layout class="QVBoxLayout" name="leftTopLayout">
+        <layout class="QVBoxLayout" name="leftTopLayout" stretch="0,0,0,1">
+         <property name="spacing"><number>4</number></property>
          <item>
           <widget class="QLabel" name="lblPlotMode">
            <property name="text">
@@ -93,19 +94,27 @@
           <height>263</height>
          </rect>
         </property>
-        <layout class="QVBoxLayout" name="leftBottomLayout">
+        <layout class="QVBoxLayout" name="leftBottomLayout" stretch="0,1,0">
+         <property name="spacing"><number>4</number></property>
          <item>
-          <widget class="QLabel" name="lbl3DGroups">
-           <property name="text">
-            <string>3D Groups</string>
-           </property>
+          <widget class="QWidget" name="groupsHeader" native="true">
+           <layout class="QHBoxLayout" name="groupsHeaderLayout">
+            <property name="leftMargin"><number>0</number></property>
+            <property name="topMargin"><number>0</number></property>
+            <property name="rightMargin"><number>0</number></property>
+            <property name="bottomMargin"><number>0</number></property>
+            <item><widget class="QLabel" name="lbl3DGroups">
+             <property name="text"><string>3D Groups</string></property>
+            </widget></item>
+            <item><widget class="QToolButton" name="btnAddGroup">
+             <property name="text"><string>+</string></property>
+             <property name="toolTip"><string>Add new 3D group</string></property>
+            </widget></item>
+           </layout>
           </widget>
          </item>
          <item>
           <widget class="QTreeWidget" name="tree3DGroups">
-           <property name="maximumHeight">
-            <number>150</number>
-           </property>
            <property name="headerHidden">
             <bool>false</bool>
            </property>
@@ -130,13 +139,6 @@
           <widget class="QLabel" name="lblSignals">
            <property name="text">
             <string>Available Signals</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QListWidget" name="listSignals">
-           <property name="selectionMode">
-            <enum>QAbstractItemView::ExtendedSelection</enum>
            </property>
           </widget>
          </item>

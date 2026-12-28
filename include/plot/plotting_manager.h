@@ -2,7 +2,6 @@
 #include <QWidget>
 #include <QSplitter>
 #include <QTreeWidget>
-#include <QListWidget>
 #include <QLineEdit>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -15,6 +14,7 @@
 
 namespace Ui { class PlottingManager; }
 class PlotSignalRegistry;
+class SciDoubleSpinBox;
 
 class PlottingManager : public QWidget {
     Q_OBJECT
@@ -24,8 +24,6 @@ public:
 
 private slots:
     void refreshSignalList();
-    void onSignalSelectionChanged();
-    void onEnabledToggled(QListWidgetItem* item);
 
     void onXAxisChanged();
     void onYAxisChanged();
@@ -41,10 +39,12 @@ private:
     void apply2DAxisSettings();
     void apply3DAxisSettings();
     void buildSettingsTree();
-    void updateSignalStyleSize();
+    void updateSignalStyleRows();
+    void updateGroupStyleRows();
     void updateGroups3DList(QTreeWidget* tree);
     void setup3DGroupsTree();
-    void updateYAxisControlsVisibility();
+    void refreshGroupBindings(const QVector<PlotSignalDef>& definitions);
+    void updateYAxisEditability();
     void onPlotModeChanged(int index);
 
     // Set scroll mode to ScrollPerPixel for smooth, fine-grained scrolling
@@ -60,20 +60,14 @@ private:
     QSpinBox*       spinXTicks     = nullptr;
     QCheckBox*      chkShowXTicks  = nullptr;
     QCheckBox*      chkSciX        = nullptr;
-    QLineEdit*      txtXLabel      = nullptr;
 
     // X axis controls (for 3D plotting - replacing time-based controls)
     QComboBox*      cmbXType       = nullptr;
     QCheckBox*      checkXAutoExpand = nullptr;
     QCheckBox*      checkXAutoShrink = nullptr;
-    QDoubleSpinBox* doubleXMin     = nullptr;
-    QDoubleSpinBox* doubleXMax     = nullptr;
+    SciDoubleSpinBox* doubleXMin     = nullptr;
+    SciDoubleSpinBox* doubleXMax     = nullptr;
 
-    QComboBox*      cmbYType       = nullptr;
-    QCheckBox*      checkYAutoExpand = nullptr;
-    QCheckBox*      checkYAutoShrink = nullptr;
-    QDoubleSpinBox* doubleYMin     = nullptr;
-    QDoubleSpinBox* doubleYMax     = nullptr;
     // Y axis extras (shared between 2D/3D)
     QSpinBox*       spinYTicks     = nullptr;
     QCheckBox*      chkShowYTicks  = nullptr;
@@ -83,21 +77,21 @@ private:
     QComboBox*      cmbYType2D     = nullptr;
     QCheckBox*      checkYAutoExpand2D = nullptr;
     QCheckBox*      checkYAutoShrink2D = nullptr;
-    QDoubleSpinBox* doubleYMin2D   = nullptr;
-    QDoubleSpinBox* doubleYMax2D   = nullptr;
+    SciDoubleSpinBox* doubleYMin2D   = nullptr;
+    SciDoubleSpinBox* doubleYMax2D   = nullptr;
 
     QComboBox*      cmbYType3D     = nullptr;
     QCheckBox*      checkYAutoExpand3D = nullptr;
     QCheckBox*      checkYAutoShrink3D = nullptr;
-    QDoubleSpinBox* doubleYMin3D   = nullptr;
-    QDoubleSpinBox* doubleYMax3D   = nullptr;
+    SciDoubleSpinBox* doubleYMin3D   = nullptr;
+    SciDoubleSpinBox* doubleYMax3D   = nullptr;
 
     // Z axis controls (for 3D plotting)
     QComboBox*      cmbZType       = nullptr;
     QCheckBox*      checkZAutoExpand = nullptr;
     QCheckBox*      checkZAutoShrink = nullptr;
-    QDoubleSpinBox* doubleZMin     = nullptr;
-    QDoubleSpinBox* doubleZMax     = nullptr;
+    SciDoubleSpinBox* doubleZMin     = nullptr;
+    SciDoubleSpinBox* doubleZMax     = nullptr;
     // Z axis extras
     QSpinBox*       spinZTicks     = nullptr;
     QCheckBox*      chkShowZTicks  = nullptr;
@@ -128,7 +122,6 @@ private:
     // Section items for show/hide based on signal selection
     QTreeWidgetItem* signalStyleSection = nullptr;
     QTreeWidgetItem* signalMathSection  = nullptr;
-    QTreeWidgetItem* signalStyleItem    = nullptr;
 
     // X-axis section items (separate widgets per mode)
     QTreeWidgetItem* xAxis2DItem = nullptr;
@@ -143,11 +136,6 @@ private:
     QTreeWidgetItem* coordinateSection = nullptr;
     QTreeWidgetItem* zAxisSection = nullptr;
     QTreeWidgetItem* groupStyleSection = nullptr;
-    // The tree item and content widget used for the Group Style section so we can update its
-    // size hint when controls hide/show (allow the section to shrink vertically).
-    QTreeWidgetItem* groupStyleItem = nullptr;
-    QWidget*        groupStyleContent = nullptr;
-
     // Group Style controls (3D-only, visible when a single 3D group is selected)
     // Tail (time-history) controls
     QCheckBox*      chkTailEnable = nullptr;
@@ -181,16 +169,18 @@ private:
     QWidget*        headColorDot = nullptr;
     QToolButton*    btnHeadPickColor = nullptr;
     QComboBox*      cmbHeadPointStyle = nullptr;
-    QWidget*        headPointStyleRow = nullptr;
     QSpinBox*       spinHeadPointSize = nullptr;
     QWidget*        headPointSizeRow = nullptr;
 
     // Ordering state
-    QVector<QString> signalOrder_;    // All tagged signals in desired vertical order
+    QTreeWidget* signalTree_ = nullptr;
+    bool loadingStyle_ = false;
+    void updateEnabledSignals();
     QVector<QString> enabledOrdered_; // Enabled (shown) signals in display/legend order
 
     // 3D Groups data
     QVector<Plot3DGroup> groups3D_;
+    QHash<QString, QString> bindingLabels_;
 
     int selectedGroupIndex_ = -1;
 

@@ -50,7 +50,6 @@ public:
 
     // Global epoch (start) time in ns for plotting (relative X ticks)
     qint64 epochNs() const;
-    void resetEpochToNow();
     // Clear all recorded samples (keep tags) and reset epoch to now
     void clearAllSamplesAndResetEpoch();
 
@@ -64,6 +63,7 @@ signals:
 private:
     PlotSignalRegistry();
     mutable QReadWriteLock lock_;
+    QSet<QString> pendingSignals_;
     QHash<QString, PlotSignalDef> defs_;         // id -> def
     QVector<QString> order_;                     // insertion order of ids
     QHash<QString, QVector<PlotSignalSample>> data_; // id -> samples (append-only)

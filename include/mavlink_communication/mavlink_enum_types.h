@@ -36,7 +36,7 @@
 #define MAVLINK_ENUM_TYPES_H
 
 #include <QMetaEnum>
-#include "default_ui_config.h"
+#include "general/widget_helpers.h"
 
 class mavlink_enums : public QObject
 {

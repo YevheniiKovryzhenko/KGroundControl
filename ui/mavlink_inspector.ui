@@ -3,415 +3,81 @@
  <class>MavlinkInspector</class>
  <widget class="QWidget" name="MavlinkInspector">
   <property name="geometry">
-   <rect>
-    <x>0</x>
-    <y>0</y>
-    <width>860</width>
-    <height>640</height>
-   </rect>
+   <rect><x>0</x><y>0</y><width>1200</width><height>700</height></rect>
   </property>
-  <property name="sizePolicy">
-   <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
-    <horstretch>0</horstretch>
-    <verstretch>0</verstretch>
-   </sizepolicy>
-  </property>
-  <property name="minimumSize">
-   <size>
-    <width>440</width>
-    <height>300</height>
-   </size>
-  </property>
-  <property name="maximumSize">
-   <size>
-    <width>16777215</width>
-    <height>16777215</height>
-   </size>
-  </property>
-  <property name="windowTitle">
-   <string>Form</string>
-  </property>
-  <property name="locale">
-   <locale language="English" country="UnitedStates"/>
-  </property>
-  <layout class="QVBoxLayout" name="verticalLayout_8">
+  <property name="windowTitle"><string>MAVLink Inspector</string></property>
+  <layout class="QVBoxLayout" name="mainLayout" stretch="0,1">
    <item>
-    <layout class="QHBoxLayout" name="horizontalLayout">
-     <property name="spacing">
-      <number>3</number>
-     </property>
+    <layout class="QHBoxLayout" name="sourceLayout">
      <item>
-      <layout class="QVBoxLayout" name="verticalLayout">
-       <property name="spacing">
-        <number>3</number>
-       </property>
-       <item>
-  <widget class="QLabel" name="textBrowser_2">
-         <property name="sizePolicy">
-          <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
-           <horstretch>0</horstretch>
-           <verstretch>0</verstretch>
-          </sizepolicy>
-         </property>
-         <property name="minimumSize">
-          <size>
-           <width>95</width>
-           <height>20</height>
-          </size>
-         </property>
-         <property name="maximumSize">
-          <size>
-           <width>500</width>
-           <height>30</height>
-          </size>
-         </property>
-         <property name="sizeIncrement">
-          <size>
-           <width>0</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="baseSize">
-          <size>
-           <width>0</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="layoutDirection">
-          <enum>Qt::LeftToRight</enum>
-         </property>
-         <property name="autoFillBackground">
-          <bool>false</bool>
-         </property>
-         <property name="text">
-          <string>System Id:</string>
-         </property>
-        </widget>
-       </item>
-       <item>
-  <widget class="QComboBox" name="cmbx_sysid">
-         <property name="toolTip">
-          <string>Select a MAVLink System ID to filter messages</string>
-         </property>
-         <property name="sizePolicy">
-          <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
-           <horstretch>30</horstretch>
-           <verstretch>0</verstretch>
-          </sizepolicy>
-         </property>
-         <property name="minimumSize">
-          <size>
-           <width>50</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="maximumSize">
-          <size>
-           <width>500</width>
-           <height>16777215</height>
-          </size>
-         </property>
-         <property name="baseSize">
-          <size>
-           <width>0</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="sizeAdjustPolicy">
-          <enum>QComboBox::AdjustToContents</enum>
-         </property>
-        </widget>
-       </item>
-      </layout>
+      <widget class="QLabel" name="label_port_name">
+       <property name="text"><string>Port</string></property>
+       <property name="buddy"><cstring>cmbx_port_name</cstring></property>
+      </widget>
      </item>
      <item>
-      <layout class="QVBoxLayout" name="verticalLayout_2">
-       <property name="spacing">
-        <number>3</number>
-       </property>
-       <item>
-  <widget class="QLabel" name="textBrowser_3">
-         <property name="sizePolicy">
-          <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
-           <horstretch>0</horstretch>
-           <verstretch>0</verstretch>
-          </sizepolicy>
-         </property>
-         <property name="minimumSize">
-          <size>
-           <width>160</width>
-           <height>30</height>
-          </size>
-         </property>
-         <property name="maximumSize">
-          <size>
-           <width>500</width>
-           <height>30</height>
-          </size>
-         </property>
-         <property name="sizeIncrement">
-          <size>
-           <width>0</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="baseSize">
-          <size>
-           <width>0</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="layoutDirection">
-          <enum>Qt::LeftToRight</enum>
-         </property>
-         <property name="autoFillBackground">
-          <bool>false</bool>
-         </property>
-         <property name="text">
-          <string>Component ID:</string>
-         </property>
-        </widget>
-       </item>
-       <item>
-  <widget class="QComboBox" name="cmbx_compid">
-         <property name="toolTip">
-          <string>Select a Component ID to filter messages</string>
-         </property>
-         <property name="sizePolicy">
-          <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
-           <horstretch>30</horstretch>
-           <verstretch>0</verstretch>
-          </sizepolicy>
-         </property>
-         <property name="minimumSize">
-          <size>
-           <width>160</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="maximumSize">
-          <size>
-           <width>500</width>
-           <height>16777215</height>
-          </size>
-         </property>
-         <property name="baseSize">
-          <size>
-           <width>0</width>
-           <height>0</height>
-          </size>
-         </property>
-         <property name="sizeAdjustPolicy">
-          <enum>QComboBox::AdjustToContents</enum>
-         </property>
-        </widget>
-       </item>
-      </layout>
+      <widget class="QComboBox" name="cmbx_port_name">
+       <property name="toolTip"><string>Connection used to send commands to the selected vehicle and component</string></property>
+       <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property>
+       <property name="minimumContentsLength"><number>15</number></property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="label_sysid">
+       <property name="text"><string>System ID</string></property>
+       <property name="buddy"><cstring>cmbx_sysid</cstring></property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="cmbx_sysid">
+       <property name="toolTip"><string>Select a MAVLink system to filter messages</string></property>
+       <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property>
+       <property name="minimumContentsLength"><number>10</number></property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="label_compid">
+       <property name="text"><string>Component ID</string></property>
+       <property name="buddy"><cstring>cmbx_compid</cstring></property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="cmbx_compid">
+       <property name="toolTip"><string>Select a component to filter messages</string></property>
+       <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property>
+       <property name="minimumContentsLength"><number>18</number></property>
+      </widget>
      </item>
      <item>
       <spacer name="horizontalSpacer">
-       <property name="orientation">
-        <enum>Qt::Horizontal</enum>
-       </property>
-       <property name="sizeType">
-        <enum>QSizePolicy::Expanding</enum>
-       </property>
-       <property name="sizeHint" stdset="0">
-        <size>
-         <width>40</width>
-         <height>20</height>
-        </size>
-       </property>
+       <property name="orientation"><enum>Qt::Horizontal</enum></property>
+       <property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property>
       </spacer>
      </item>
      <item>
-       <widget class="QPushButton" name="btn_clear">
-       <property name="text">
-        <string>Clear</string>
-       </property>
-        <property name="toolTip">
-         <string>Clear counters and message table</string>
-        </property>
+      <widget class="QPushButton" name="btn_clear">
+       <property name="text"><string>Clear</string></property>
+       <property name="toolTip"><string>Clear counters and message table</string></property>
       </widget>
      </item>
     </layout>
    </item>
-  <item>
-   <widget class="QSplitter" name="splitter_main">
-    <property name="orientation">
-    <enum>Qt::Vertical</enum>
-    </property>
-    <widget class="QSplitter" name="splitter_mid">
-    <property name="orientation">
-     <enum>Qt::Horizontal</enum>
-    </property>
-    <widget class="QScrollArea" name="scrollArea">
-     <property name="sizePolicy">
-      <sizepolicy hsizetype="MinimumExpanding" vsizetype="MinimumExpanding">
-      <horstretch>0</horstretch>
-      <verstretch>0</verstretch>
-      </sizepolicy>
-     </property>
-     <property name="minimumSize">
-      <size>
-      <width>150</width>
-      <height>0</height>
-      </size>
-     </property>
-     <property name="widgetResizable">
-      <bool>true</bool>
-     </property>
-     <widget class="QWidget" name="scrollAreaWidgetContents">
-      <property name="geometry">
-      <rect>
-       <x>0</x>
-       <y>0</y>
-       <width>166</width>
-       <height>228</height>
-      </rect>
-      </property>
-     </widget>
-    </widget>
-    <widget class="QScrollArea" name="scrollArea_cmds">
-     <property name="sizePolicy">
-      <sizepolicy hsizetype="Preferred" vsizetype="MinimumExpanding">
-      <horstretch>0</horstretch>
-      <verstretch>0</verstretch>
-      </sizepolicy>
-     </property>
-     <property name="minimumSize">
-      <size>
-      <width>255</width>
-      <height>0</height>
-      </size>
-     </property>
-     <property name="widgetResizable">
-      <bool>true</bool>
-     </property>
-     <widget class="QWidget" name="scrollAreaWidgetContents_2">
-      <property name="geometry">
-      <rect>
-       <x>0</x>
-       <y>0</y>
-       <width>253</width>
-       <height>230</height>
-      </rect>
-      </property>
-      <layout class="QVBoxLayout" name="verticalLayout_6">
-      <property name="leftMargin">
-       <number>3</number>
-      </property>
-      <property name="topMargin">
-       <number>3</number>
-      </property>
-      <property name="rightMargin">
-       <number>3</number>
-      </property>
-      <property name="bottomMargin">
-       <number>3</number>
-      </property>
-      <item>
-       <layout class="QVBoxLayout" name="verticalLayout_4">
-        <property name="spacing">
-        <number>3</number>
-        </property>
-        <item>
-        <layout class="QHBoxLayout" name="horizontalLayout_8">
-         <property name="spacing">
-          <number>3</number>
-         </property>
-         <item>
-          <widget class="QLabel" name="textBrowser_5">
-          <property name="sizePolicy">
-           <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
-            <horstretch>0</horstretch>
-            <verstretch>0</verstretch>
-           </sizepolicy>
-          </property>
-          <property name="minimumSize">
-           <size>
-            <width>120</width>
-            <height>30</height>
-           </size>
-          </property>
-          <property name="maximumSize">
-           <size>
-            <width>0</width>
-            <height>30</height>
-           </size>
-          </property>
-          <property name="sizeIncrement">
-           <size>
-            <width>0</width>
-            <height>0</height>
-           </size>
-          </property>
-          <property name="baseSize">
-           <size>
-            <width>0</width>
-            <height>0</height>
-           </size>
-          </property>
-          <property name="layoutDirection">
-           <enum>Qt::LeftToRight</enum>
-          </property>
-          <property name="autoFillBackground">
-           <bool>false</bool>
-          </property>
-           <property name="text">
-            <string>Port to write:</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-         <widget class="QPushButton" name="btn_refresh_port_names">
-          <property name="text">
-           <string>Refresh</string>
-          </property>
-                <property name="toolTip">
-                 <string>Refresh available connections</string>
-                </property>
-          </widget>
-         </item>
-        </layout>
-        </item>
-        <item>
-  <widget class="QComboBox" name="cmbx_port_name">
-         <property name="toolTip">
-          <string>Connection used to send commands to the selected vehicle/component</string>
-         </property>
-         <property name="sizePolicy">
-          <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
-          <horstretch>0</horstretch>
-          <verstretch>0</verstretch>
-          </sizepolicy>
-         </property>
-         <property name="minimumSize">
-          <size>
-          <width>0</width>
-          <height>0</height>
-          </size>
-         </property>
-         <property name="maximumSize">
-          <size>
-          <width>16777215</width>
-          <height>16777215</height>
-          </size>
-         </property>
-         <property name="baseSize">
-          <size>
-          <width>0</width>
-          <height>0</height>
-          </size>
-         </property>
-         <property name="sizeAdjustPolicy">
-          <enum>QComboBox::AdjustToContents</enum>
-         </property>
-        </widget>
-        </item>
-       </layout>
-      </item>
-      <item>
+   <item>
+    <widget class="QSplitter" name="splitter_main">
+     <property name="orientation"><enum>Qt::Horizontal</enum></property>
+     <property name="childrenCollapsible"><bool>false</bool></property>
+     <widget class="QWidget" name="vehiclePanel">
+      <layout class="QVBoxLayout" name="vehiclePanelLayout" stretch="1,0">
+       <property name="spacing"><number>0</number></property>
+       <property name="leftMargin"><number>0</number></property>
+       <property name="topMargin"><number>0</number></property>
+       <property name="rightMargin"><number>0</number></property>
+       <property name="bottomMargin"><number>0</number></property>
+       <item>
+        <widget class="QSplitter" name="commandReportsSplitter">
+      <property name="orientation"><enum>Qt::Vertical</enum></property>
+      <property name="childrenCollapsible"><bool>false</bool></property>
+      <property name="minimumSize"><size><width>280</width><height>0</height></size></property>
        <widget class="QGroupBox" name="groupBox_vehicle_commands">
         <property name="sizePolicy">
         <sizepolicy hsizetype="Minimum" vsizetype="Preferred">
@@ -557,77 +223,36 @@
          </item>
         </layout>
        </widget>
-      </item>
-      <item>
-       <spacer name="verticalSpacer">
-        <property name="orientation">
-        <enum>Qt::Vertical</enum>
-        </property>
-        <property name="sizeHint" stdset="0">
-        <size>
-         <width>0</width>
-         <height>40</height>
-        </size>
-        </property>
-       </spacer>
-      </item>
+        </widget>
+       </item>
+       <item>
+        <spacer name="vehiclePanelSpace">
+         <property name="orientation"><enum>Qt::Vertical</enum></property>
+         <property name="sizeHint" stdset="0"><size><width>0</width><height>0</height></size></property>
+        </spacer>
+       </item>
       </layout>
      </widget>
-    </widget>
-    </widget>
-    <widget class="QGroupBox" name="groupBox_msg_browser">
-     <property name="enabled">
-      <bool>true</bool>
-     </property>
-     <property name="contextMenuPolicy">
-      <enum>Qt::DefaultContextMenu</enum>
-     </property>
-     <property name="title">
-      <string/>
-     </property>
-     <property name="flat">
-      <bool>false</bool>
-     </property>
-     <layout class="QVBoxLayout" name="verticalLayout_7">
-      <property name="spacing">
-       <number>3</number>
-      </property>
-      <property name="leftMargin">
-       <number>3</number>
-      </property>
-      <property name="topMargin">
-       <number>3</number>
-      </property>
-      <property name="rightMargin">
-       <number>3</number>
-      </property>
-      <property name="bottomMargin">
-       <number>3</number>
-      </property>
-    <item>
-     <widget class="QTreeWidget" name="tree_msg_browser">
-      <property name="alternatingRowColors">
-       <bool>true</bool>
-      </property>
-      <property name="uniformRowHeights">
-       <bool>true</bool>
-      </property>
-      <column>
-       <property name="text">
-        <string>Field</string>
-       </property>
-      </column>
-      <column>
-       <property name="text">
-        <string>Value</string>
-       </property>
-      </column>
+     <widget class="QListWidget" name="streams">
+      <property name="minimumSize"><size><width>200</width><height>0</height></size></property>
+      <property name="selectionMode"><enum>QAbstractItemView::MultiSelection</enum></property>
+      <property name="uniformItemSizes"><bool>true</bool></property>
+      <property name="spacing"><number>2</number></property>
+      <property name="verticalScrollMode"><enum>QAbstractItemView::ScrollPerPixel</enum></property>
+      <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property>
      </widget>
-    </item>
-     </layout>
+     <widget class="QTreeWidget" name="tree_msg_browser">
+      <property name="minimumSize"><size><width>270</width><height>0</height></size></property>
+      <property name="uniformRowHeights"><bool>true</bool></property>
+      <property name="selectionMode"><enum>QAbstractItemView::NoSelection</enum></property>
+      <property name="verticalScrollMode"><enum>QAbstractItemView::ScrollPerPixel</enum></property>
+      <property name="expandsOnDoubleClick"><bool>false</bool></property>
+      <column><property name="text"><string>Field</string></property></column>
+      <column><property name="text"><string>Value</string></property></column>
+      <column><property name="text"><string>Plot</string></property></column>
+     </widget>
     </widget>
-   </widget>
-  </item>
+   </item>
   </layout>
  </widget>
  <resources/>

@@ -12,7 +12,16 @@
 #include <QPainterPath>
 #include <cmath>
 #include <algorithm>
-// quiet build: avoid noisy debug prints in release UI
+
+static QQuaternion bodyToWorld(double roll, double pitch, double yaw)
+{
+    // MAVLink attitude is intrinsic Z-Y-X in radians. Roll and pitch follow
+    // the vehicle heading, so compose yaw * pitch * roll in that order.
+    const QQuaternion x(std::cos(roll / 2), std::sin(roll / 2), 0, 0);
+    const QQuaternion y(std::cos(pitch / 2), 0, std::sin(pitch / 2), 0);
+    const QQuaternion z(std::cos(yaw / 2), 0, 0, std::sin(yaw / 2));
+    return (z * y * x).normalized();
+}
 
 PlotCanvas::PlotCanvas(QWidget* parent) : QWidget(parent) {
     setAutoFillBackground(true);
@@ -92,13 +101,6 @@ void PlotCanvas::setRegistry(PlotSignalRegistry* reg) {
 void PlotCanvas::setEnabledSignals(const QVector<QString>& ids) {
     enabledIds_ = ids;
     update();
-}
-
-// Quaternion-based camera orientation setter
-void PlotCanvas::setCameraOrientation(const QQuaternion& orientation) {
-    cameraOrientation_ = orientation.normalized();
-    update();
-    emit cameraChanged(cameraOrientation_, cameraDistance_);
 }
 
 void PlotCanvas::setCameraDistance(float distance) {
@@ -226,25 +228,32 @@ void PlotCanvas::resetCamera() {
     // Reset rotations to sensible defaults and auto-range distance to fit data
     cameraOrientation_ = QQuaternion::fromEulerAngles(-176.0f, -115.0f, 77.0f);
     cameraOrientation_.normalize();
-    // If data exists, compute distance to fit it; otherwise fall back to default
-    if (!autoRangeCamera()) {
-        cameraDistance_ = 0.35f;
-    }
-    update();
-    emit cameraChanged(cameraOrientation_, cameraDistance_);
+    autoRangeCamera();
 }
 
-QVector<PlotSignalSample> PlotCanvas::transformedSamples(const QString& id) const
+void PlotCanvas::setGroups3D(const QVector<Plot3DGroup>& groups)
 {
-    QVector<PlotSignalSample> result;
-    if (!registry_) return result;
-    const auto samples = registry_->getSamples(id);
-    for (const auto& sample : samples) {
-        if (paused_ && sample.t_ns > pausedTimeNs_) continue;
-        double value;
-        if (transformValue(id, sample.value, value)) result.append({sample.t_ns, value});
+    auto enabledNames = [](const auto& list) {
+        QStringList names;
+        for (const auto& group : list)
+            if (group.enabled) names.append(group.name);
+        return names;
+    };
+    const auto old = enabledNames(groups3D_);
+    groups3D_ = groups;
+    const auto names = enabledNames(groups);
+    if (old != names) {
+        if (!names.contains(followGroup_)) followGroup_.clear();
+        if (old.isEmpty()) fitPending_ = true;
+        emit groupsChanged(names);
     }
-    return result;
+    if (mode_ == Mode3D) update();
+}
+
+void PlotCanvas::setFollowGroup(const QString& name)
+{
+    followGroup_ = name;
+    autoRangeCamera();
 }
 
 // Use X sample times within the shared history, holding the latest Y/Z value
@@ -267,97 +276,39 @@ QVector<PlotCanvas::GroupSample> PlotCanvas::groupSamples(const Plot3DGroup& gro
     end = qMin(end, now);
     if (group.tailEnabled && group.tailTimeSpanSec > 0)
         start = qMax(start, now - qint64(group.tailTimeSpanSec * 1e9));
-    qsizetype indices[3] = {0, 0, 0};
-    for (const auto& sample : axes[0]) {
-        if (sample.t_ns < start || sample.t_ns > end) continue;
-        double values[3];
-        bool valid = true;
-        for (int i = 0; i < 3; ++i) {
-            const auto& axis = axes[i];
-            while (indices[i] + 1 < axis.size() && axis[indices[i] + 1].t_ns <= sample.t_ns) ++indices[i];
-            if (!transformValue(group.signalIds[i], axis[indices[i]].value, values[i])) { valid = false; break; }
-        }
-        if (valid) result.append({sample.t_ns, QVector3D(values[0], values[1], values[2])});
+    auto after = [](const auto& samples, qint64 t) {
+        return std::upper_bound(samples.cbegin(), samples.cend(), t,
+            [](qint64 t, const PlotSignalSample& s) { return t < s.t_ns; });
+    };
+    const auto& x = axes.constFirst();
+    auto stop = after(x, end);
+    if (stop == x.cbegin() || (stop - 1)->t_ns < start) return result;
+    auto first = group.tailEnabled
+        ? std::lower_bound(x.cbegin(), stop, start, [](const PlotSignalSample& s, qint64 t) { return s.t_ns < t; })
+        : stop - 1;
+    result.reserve(stop - first);
+    auto y = after(axes.at(1), first->t_ns) - 1;
+    auto z = after(axes.at(2), first->t_ns) - 1;
+    for (auto it = first; it != stop; ++it) {
+        while (y + 1 != axes.at(1).cend() && (y + 1)->t_ns <= it->t_ns) ++y;
+        while (z + 1 != axes.at(2).cend() && (z + 1)->t_ns <= it->t_ns) ++z;
+        double a, b, c;
+        if (!transformValue(group.signalIds[0], it->value, a) ||
+            !transformValue(group.signalIds[1], y->value, b) ||
+            !transformValue(group.signalIds[2], z->value, c)) continue;
+        const QVector3D position(a, b, c);
+        if (!qIsFinite(position.x()) || !qIsFinite(position.y()) || !qIsFinite(position.z())) continue;
+        if ((xLog_ && position.x() <= 0) || (yLog_ && position.y() <= 0) || (zLog_ && position.z() <= 0)) continue;
+        result.append({it->t_ns, position});
     }
     return result;
 }
 
-bool PlotCanvas::autoRangeCamera() {
-    if (!registry_ || groups3D_.isEmpty()) return false;
-
-    // Collect per-dimension data min/max across enabled groups (reuse render3D logic)
-    double minX = std::numeric_limits<double>::infinity(), maxX = -std::numeric_limits<double>::infinity();
-    double minY = std::numeric_limits<double>::infinity(), maxY = -std::numeric_limits<double>::infinity();
-    double minZ = std::numeric_limits<double>::infinity(), maxZ = -std::numeric_limits<double>::infinity();
-    bool anyData = false;
-    for (const auto& group : groups3D_) {
-        if (!group.enabled) continue;
-        for (const auto& sample : groupSamples(group)) {
-            const auto& v = sample.position;
-            anyData = true;
-            minX = qMin(minX, double(v.x())); maxX = qMax(maxX, double(v.x()));
-            minY = qMin(minY, double(v.y())); maxY = qMax(maxY, double(v.y()));
-            minZ = qMin(minZ, double(v.z())); maxZ = qMax(maxZ, double(v.z()));
-        }
-    }
-    if (!anyData) return false;
-
-    auto ensureRange = [](double& lo, double& hi){
-        if (!qIsFinite(lo) || !qIsFinite(hi)) { lo = -1.0; hi = 1.0; return; }
-        if (qFuzzyCompare(lo, hi) || lo > hi) {
-            double v = (qIsFinite(lo) && qIsFinite(hi) && qFuzzyCompare(lo, hi)) ? lo : 0.0;
-            if (!qIsFinite(v)) v = 0.0;
-            double delta = qMax(1e-3, qAbs(v) * 0.1);
-            lo = v - delta; hi = v + delta;
-        }
-    };
-    ensureRange(minX, maxX); ensureRange(minY, maxY); ensureRange(minZ, maxZ);
-
-    // Build normalized [-1,1] corners of the data bbox
-    auto normv = [](double v, double lo, double hi){ if (hi - lo <= 0) return 0.0; return 2.0 * ( (v - lo) / (hi - lo) ) - 1.0; };
-    QVector<QVector3D> corners;
-    corners.reserve(8);
-    for (int xi = 0; xi < 2; ++xi) for (int yi = 0; yi < 2; ++yi) for (int zi = 0; zi < 2; ++zi) {
-        double xv = xi ? maxX : minX;
-        double yv = yi ? maxY : minY;
-        double zv = zi ? maxZ : minZ;
-        double nx = normv(xv, minX, maxX);
-        double ny = normv(yv, minY, maxY);
-        double nz = normv(zv, minZ, maxZ);
-        corners.append(QVector3D(float(nx), float(ny), float(nz)));
-    }
-
-    // Rotate corners by current camera orientation and compute max projected extent
-    float maxAbs = 0.0f;
-    for (const auto& c : corners) {
-        QVector3D r = cameraOrientation_.rotatedVector(c);
-        maxAbs = qMax(maxAbs, qMax(qAbs(r.x()), qAbs(r.y())));
-    }
-
-    // Widget geometry and scale must match render3D's assumptions
-    const QRect rect = this->rect();
-    const float w = float(rect.width());
-    const float h = float(rect.height());
-    const float scale = qMin(w, h) / 10.0f;
-    const float margin = 20.0f; // pixels margin around edges
-    const float visHalf = qMax(10.0f, qMin(w, h) * 0.5f - margin);
-
-    if (maxAbs <= 1e-6f) {
-        // Degenerate: all points collapse to a single spot; pick a reasonable distance
-        cameraDistance_ = 5.0f;
-        emit cameraChanged(cameraOrientation_, cameraDistance_);
-        update();
-        return true;
-    }
-
-    // Calculate required cameraDistance so that maxAbs * scale / cameraDistance <= visHalf
-    float desired = (maxAbs * scale) / visHalf;
-    // Ensure reasonable bounds
-    desired = qBound(0.05f, desired, 1e6f);
-    cameraDistance_ = desired;
-    emit cameraChanged(cameraOrientation_, cameraDistance_);
+void PlotCanvas::autoRangeCamera()
+{
+    pan_ = {};
+    fitPending_ = true;
     update();
-    return true;
 }
 
 QColor PlotCanvas::pickColorFor(const QString& id) const {
@@ -854,7 +805,13 @@ QRect PlotCanvas::legendRect(const QRectF& plotRect) const {
 
 void PlotCanvas::mousePressEvent(QMouseEvent* ev) {
     if (mode_ == Mode3D) {
-        // Handle 3D camera controls
+        if (ev->button() == Qt::RightButton || ev->button() == Qt::MiddleButton ||
+            (ev->button() == Qt::LeftButton && ev->modifiers().testFlag(Qt::ShiftModifier))) {
+            panning_ = true;
+            lastMousePos_ = ev->pos();
+            setCursor(Qt::ClosedHandCursor);
+            return;
+        }
         if (ev->button() == Qt::LeftButton) {
             mousePressed_ = true;
             lastMousePos_ = ev->pos();
@@ -905,6 +862,12 @@ void PlotCanvas::mousePressEvent(QMouseEvent* ev) {
 }
 
 void PlotCanvas::mouseMoveEvent(QMouseEvent* ev) {
+    if (panning_) {
+        pan_ += ev->pos() - lastMousePos_;
+        lastMousePos_ = ev->pos();
+        update();
+        return;
+    }
     if (mode_ == Mode3D && mousePressed_) {
             // Handle 3D camera rotation using an arcball (virtual sphere) mapping.
             // Map previous and current mouse positions to points on a sphere centered at the widget center.
@@ -974,6 +937,11 @@ void PlotCanvas::mouseMoveEvent(QMouseEvent* ev) {
 }
 
 void PlotCanvas::mouseReleaseEvent(QMouseEvent* ev) {
+    if (panning_) {
+        panning_ = false;
+        unsetCursor();
+        return;
+    }
     if (mode_ == Mode3D && ev->button() == Qt::LeftButton) {
         mousePressed_ = false;
         // start fade-out for arcball visualization
@@ -1074,127 +1042,98 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
     // Use quaternion orientation for rotation to avoid gimbal lock
     cameraOrientation_.normalize();
 
-    // Compute axis ranges from the aligned, transformed visible history.
-    double minX = std::numeric_limits<double>::infinity(), maxX = -std::numeric_limits<double>::infinity();
-    double minY = std::numeric_limits<double>::infinity(), maxY = -std::numeric_limits<double>::infinity();
-    double minZ = std::numeric_limits<double>::infinity(), maxZ = -std::numeric_limits<double>::infinity();
-    for (const auto& group : groups3D_) {
+    struct Axis {
+        double& low;
+        double& high;
+        bool log;
+        bool expand;
+        bool shrink;
+        double smallest = std::numeric_limits<double>::infinity();
+        double largest = -std::numeric_limits<double>::infinity();
+        double offset, span;
+
+        double coordinate(double v) const { return log ? std::log10(v) : v; }
+        bool resolve() {
+            const double oldLow = low, oldHigh = high;
+            if (smallest <= largest && (expand || shrink)) {
+                const double a = coordinate(smallest), b = coordinate(largest);
+                const double pad = a == b ? 0.5 : (b - a) * 0.05;
+                const double lo = log ? std::pow(10., a - pad) : a - pad;
+                const double hi = log ? std::pow(10., b + pad) : b + pad;
+                if (expand) { low = qMin(low, lo); high = qMax(high, hi); }
+                if (shrink && lo < high && hi > low) { low = qMax(low, lo); high = qMin(high, hi); }
+                if (log && low <= 0) low = lo;
+            }
+            if (log && low <= 0) low = high > 0 ? high * 0.01 : 0.01;
+            if (!(high > low)) high = log ? low * 10 : low + 1;
+            offset = coordinate(low);
+            span = coordinate(high) - offset;
+            return low != oldLow || high != oldHigh;
+        }
+    };
+    Axis axes[] = {{xMin_, xMax_, xLog_, xAutoExpand_, xAutoShrink_},
+                   {yMin_, yMax_, yLog_, yAutoExpand_, yAutoShrink_},
+                   {zMin_, zMax_, zLog_, zAutoExpand_, zAutoShrink_}};
+    QVector<QVector<GroupSample>> histories(groups3D_.size());
+    const GroupSample *target = nullptr;
+    bool hasData = false;
+    for (qsizetype i = 0; i < groups3D_.size(); ++i) {
+        const auto& group = groups3D_.at(i);
         if (!group.enabled) continue;
-        for (const auto& sample : groupSamples(group)) {
-            const auto& v = sample.position;
-            minX = qMin(minX, double(v.x())); maxX = qMax(maxX, double(v.x()));
-            minY = qMin(minY, double(v.y())); maxY = qMax(maxY, double(v.y()));
-            minZ = qMin(minZ, double(v.z())); maxZ = qMax(maxZ, double(v.z()));
+        auto& history = histories[i];
+        history = groupSamples(group);
+        if (history.isEmpty()) continue;
+        hasData = true;
+        if (!followGroup_.isEmpty() && group.name == followGroup_) target = &history.constLast();
+        for (const auto& sample : history) {
+            for (int j = 0; j < 3; ++j) {
+                axes[j].smallest = std::min(axes[j].smallest, double(sample.position[j]));
+                axes[j].largest = std::max(axes[j].largest, double(sample.position[j]));
+            }
         }
     }
-    // Provide sensible defaults if data absent so points are visible
-    auto ensureRange = [](double& lo, double& hi){
-        if (!qIsFinite(lo) || !qIsFinite(hi)) { lo = -1.0; hi = 1.0; return; }
-        if (qFuzzyCompare(lo, hi) || lo > hi) {
-            // expand slightly around the value
-            double v = (qIsFinite(lo) && qIsFinite(hi) && qFuzzyCompare(lo, hi)) ? lo : 0.0;
-            if (!qIsFinite(v)) v = 0.0;
-            double delta = qMax(1e-3, qAbs(v) * 0.1);
-            lo = v - delta; hi = v + delta;
+    if (axes[0].resolve()) emit xAutoRangeUpdated(xMin_, xMax_);
+    if (axes[1].resolve()) emit yAutoRangeUpdated(yMin_, yMax_);
+    if (axes[2].resolve()) emit zAutoRangeUpdated(zMin_, zMax_);
+    const double minX = xMin_, minY = yMin_, minZ = zMin_;
+    const double maxX = xMax_, maxY = yMax_, maxZ = zMax_;
+    const double longest = std::max({axes[0].span, axes[1].span, axes[2].span});
+    auto normalize = [&](QVector3D v) {
+        for (int j = 0; j < 3; ++j) {
+            const auto& axis = axes[j];
+            v[j] = (2 * (axis.coordinate(v[j]) - axis.offset) - axis.span)
+                   / (proportionalAxes_ ? longest : axis.span);
         }
+        return v;
     };
-    ensureRange(minX, maxX); ensureRange(minY, maxY); ensureRange(minZ, maxZ);
-    // Apply autoscale settings: respect stored axis ranges when autoscale disabled; when enabled
-    // update stored ranges taking into account expand/shrink flags (behaviour mirrors 2D path).
-    // Use temporary variables to decide the ranges used for normalization below.
-    double dataMinX = minX, dataMaxX = maxX;
-    double dataMinY = minY, dataMaxY = maxY;
-    double dataMinZ = minZ, dataMaxZ = maxZ;
-    // If autoscale is disabled for an axis, use the user-specified stored range (xMin_/xMax_ etc.)
-    // If enabled, merge stored with data according to expand/shrink flags similar to 2D.
-    auto computeUsedRange = [&](double storedLo, double storedHi, double dataLo, double dataHi, bool autoExpand, bool autoShrink){
-        double lo = storedLo, hi = storedHi;
-        if (autoExpand || autoShrink) {
-            // Start from stored baseline
-            lo = storedLo; hi = storedHi;
-            if (autoExpand) {
-                lo = qMin(storedLo, dataLo);
-                hi = qMax(storedHi, dataHi);
-            }
-            if (autoShrink) {
-                lo = qMax(lo, dataLo);
-                hi = qMin(hi, dataHi);
-            }
-            // Ensure sensible range
-            if (!qIsFinite(lo) || !qIsFinite(hi) || lo >= hi) { lo = dataLo; hi = dataHi; }
-        } else {
-            // Manual range: prefer stored values; fall back to data if stored is degenerate
-            if (!qIsFinite(storedLo) || !qIsFinite(storedHi) || storedLo >= storedHi) { lo = dataLo; hi = dataHi; }
-            else { lo = storedLo; hi = storedHi; }
+    const auto pivot = target ? normalize(target->position) : QVector3D();
+    auto rotate = [&](const QVector3D& v) {
+        return cameraOrientation_.rotatedVector(normalize(v) - pivot);
+    };
+    if (fitPending_ && hasData && scale > 0) {
+        float distance = 0.1f;
+        for (int mask = 0; mask < 8; ++mask) {
+            const auto r = rotate({float(mask & 1 ? maxX : minX), float(mask & 2 ? maxY : minY),
+                                   float(mask & 4 ? maxZ : minZ)});
+            distance = std::max({distance, std::abs(r.x()) * scale / (0.8f * centerX),
+                                 std::abs(r.y()) * scale / (0.8f * centerY)});
         }
-        // Final ensure
-        if (!qIsFinite(lo) || !qIsFinite(hi) || lo >= hi) { lo = dataLo; hi = dataHi; }
-        return std::pair<double,double>(lo, hi);
+        fitPending_ = false;
+        cameraDistance_ = distance;
+        emit cameraChanged(cameraOrientation_, cameraDistance_);
+    }
+    auto projectWorldAxis = [&](const QVector3D& v) {
+        const auto r = rotate(v);
+        return pan_ + QPointF(centerX + r.x() * scale / cameraDistance_, centerY - r.y() * scale / cameraDistance_);
     };
 
-    auto xr = computeUsedRange(xMin_, xMax_, dataMinX, dataMaxX, xAutoExpand_, xAutoShrink_);
-    auto yr = computeUsedRange(yMin_, yMax_, dataMinY, dataMaxY, yAutoExpand_, yAutoShrink_);
-    auto zr = computeUsedRange(zMin_, zMax_, dataMinZ, dataMaxZ, zAutoExpand_, zAutoShrink_);
-    minX = xr.first; maxX = xr.second;
-    minY = yr.first; maxY = yr.second;
-    minZ = zr.first; maxZ = zr.second;
-    
-    // Emit signals only when values actually change to avoid UI freeze from redundant updates
-    if ((xAutoExpand_ || xAutoShrink_) && (!qFuzzyCompare(lastAutoXMin_, minX) || !qFuzzyCompare(lastAutoXMax_, maxX))) {
-        lastAutoXMin_ = minX; lastAutoXMax_ = maxX;
-        emit xAutoRangeUpdated(minX, maxX);
-    }
-    if ((yAutoExpand_ || yAutoShrink_) && (!qFuzzyCompare(lastAutoYMin_, minY) || !qFuzzyCompare(lastAutoYMax_, maxY))) {
-        lastAutoYMin_ = minY; lastAutoYMax_ = maxY;
-        emit yAutoRangeUpdated(minY, maxY);
-    }
-    if ((zAutoExpand_ || zAutoShrink_) && (!qFuzzyCompare(lastAutoZMin_, minZ) || !qFuzzyCompare(lastAutoZMax_, maxZ))) {
-        lastAutoZMin_ = minZ; lastAutoZMax_ = maxZ;
-        emit zAutoRangeUpdated(minZ, maxZ);
-    }
-    
-    // Cache the ranges used for projection so drawCenterAxes can project world (0,0,0) consistently
-    renderMinX_ = minX; renderMaxX_ = maxX;
-    renderMinY_ = minY; renderMaxY_ = maxY;
-    renderMinZ_ = minZ; renderMaxZ_ = maxZ;
-    // Render the same aligned, transformed history used for axis and camera ranges.
-    for (const auto& group : groups3D_) {
-        if (!group.enabled || group.signalIds.isEmpty()) continue;
-
-        const auto aligned = groupSamples(group);
+    for (qsizetype i = 0; i < histories.size(); ++i) {
+        const auto& aligned = histories.at(i);
         if (aligned.isEmpty()) continue;
-        QVector<QVector3D> pts;
-        pts.reserve(aligned.size());
-        for (const auto& sample : aligned) {
-            pts.append(sample.position);
-        }
-
-        // Use global axis bounds for normalization to keep data aligned with axes
-        // (data will be clipped to axis ranges)
-        auto normv = [](double v, double lo, double hi, bool logScale) {
-            if (hi - lo <= 0) return 0.0;
-            if (logScale) {
-                // Apply log transform: ensure positive values
-                if (v <= 0 || lo <= 0 || hi <= 0) return 0.0; // Skip invalid values for log scale
-                double logV = std::log10(v);
-                double logLo = std::log10(lo);
-                double logHi = std::log10(hi);
-                if (logHi - logLo <= 0) return 0.0;
-                return 2.0 * ((logV - logLo) / (logHi - logLo)) - 1.0;
-            } else {
-                return 2.0 * ((v - lo) / (hi - lo)) - 1.0;
-            }
-        };
-        QVector<QPointF> screenPts; screenPts.reserve(pts.size());
-        for (const auto& v : pts) {
-            // Use global axis min/max (minX, maxX, etc.) for normalization
-            QVector3D npt(normv(v.x(), minX, maxX, xLog_), normv(v.y(), minY, maxY, yLog_), normv(v.z(), minZ, maxZ, zLog_));
-            // rotate using quaternion
-            QVector3D r = cameraOrientation_.rotatedVector(npt);
-            float sx = centerX + r.x() * scale / cameraDistance_;
-            float sy = centerY - r.y() * scale / cameraDistance_;
-            screenPts.append(QPointF(sx, sy));
-        }
+        const auto& group = groups3D_.at(i);
+        QVector<QPointF> screenPts;
+        screenPts.reserve(aligned.size());
+        for (const auto& sample : aligned) screenPts.append(projectWorldAxis(sample.position));
 
         // Helper to draw a marker for head/tail points
         auto drawMarker = [&](QPainter& painter, const QPointF& c, const QString& style, int size, const QColor& col){
@@ -1266,193 +1205,92 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
         };
 
         // Draw fading polyline: older samples lighter (lower alpha)
-        // Respect group-level tailEnabled and tailTimeSpanSec: if tail disabled, only show head
-            if (!group.tailEnabled) {
-            // Show only the latest point (head)
-            const QPointF& c = screenPts.last();
-            QColor headCol = group.headColor.isValid() ? group.headColor : group.color;
-            drawMarker(p, c, group.headPointStyle, group.headPointSize, headCol);
-                if (show3DGroupNames_) {
-                    p.setPen(QPen(Qt::white));
-                    p.drawText(c + QPointF(8, -8), group.name);
-                }
-        } else {
-            const int NM = screenPts.size();
-            if (NM <= 0) continue;
-            if (NM == 1) {
-                // Single point: draw head using headColor (fallback to group's base color)
-                QColor headCol = group.headColor.isValid() ? group.headColor : group.color;
-                drawMarker(p, screenPts.first(), group.headPointStyle, group.headPointSize, headCol);
-            } else {
-                // If configured as scatter-only tail, draw only markers for points and highlight last as head
-                // Determine whether to show points/lines based on style selections.
-                const bool showPoints = (group.tailPointStyle != "None");
-                const bool showLines = (group.tailLineStyle != "None");
+        const int NM = screenPts.size();
+        if (NM > 1) {
+            // If configured as scatter-only tail, draw only markers for points and highlight last as head
+            // Determine whether to show points/lines based on style selections.
+            const bool showPoints = (group.tailPointStyle != "None");
+            const bool showLines = (group.tailLineStyle != "None");
 
-                // Points will be drawn once below (after lines if present), so avoid double-drawing here.
-                // If lines requested, draw fading polyline using group's line style and dash pattern
-                if (showLines) {
-                    for (int i = 0; i < NM-1; ++i) {
-                        double alphaFrac = double(i) / double(qMax(1, NM-1)); // 0..1 older->newer
-                        int alpha = int(80 + alphaFrac * 175); // range [80,255]
-                        QColor col = group.tailLineColor.isValid() ? group.tailLineColor : group.color; col.setAlpha(alpha);
-                        int lw = qMax(1, group.tailLineWidth);
-                        QPen pen(col, lw);
-                        // handle dash patterns
-                        if (group.tailLineStyle == "Solid") {
-                            pen.setStyle(Qt::SolidLine);
-                        } else if (group.tailLineStyle == "Dash") {
-                            pen.setStyle(Qt::CustomDashLine);
-                            pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength)});
-                        } else if (group.tailLineStyle == "Double Dash") {
-                            pen.setStyle(Qt::CustomDashLine);
-                            pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength), double(group.tailDashLength), double(group.tailGapLength)});
-                        } else if (group.tailLineStyle == "Dash-Dot") {
-                            pen.setStyle(Qt::CustomDashLine);
-                            pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength), 1.0, double(group.tailGapLength)});
-                        } else if (group.tailLineStyle == "Dash-Dot-Dot") {
-                            pen.setStyle(Qt::CustomDashLine);
-                            pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength), 1.0, double(group.tailGapLength), 1.0, double(group.tailGapLength)});
-                        } else {
-                            pen.setStyle(Qt::SolidLine);
-                        }
-                        p.setPen(pen);
-                        p.drawLine(screenPts[i], screenPts[i+1]);
-                    }
-                }
-
-                // Draw tail markers (excluding the head) only when tail point style is enabled
-                if (showPoints) {
-                    for (int i = 0; i < NM-1; ++i) {
-                        int sz = group.tailPointSize;
-                        QColor col = group.tailPointColor.isValid() ? group.tailPointColor : group.color; col.setAlpha(200);
-                        drawMarker(p, screenPts[i], group.tailPointStyle, sz, col);
-                    }
-                }
-
-                // Draw the head marker using the head-specific style/size unless head style is "None"
-                if (group.headPointStyle != "None") {
-                    QColor headCol = group.headColor.isValid() ? group.headColor : group.color;
-                    if (group.headPointStyle == "Axes") {
-                        // compute orientation quaternion from group's attitude signals if present
-                        QQuaternion orient = QQuaternion::fromEulerAngles(0,0,0); // identity
-                        if (group.attitudeMode == "Quaternion") {
-                            // fetch latest quaternion samples (assume registry provides latest value at index 0)
-                            double qx=0,qy=0,qz=0,qw=1; bool ok=false;
-                            const auto s_qx = transformedSamples(group.qxSignal);
-                            const auto s_qy = transformedSamples(group.qySignal);
-                            const auto s_qz = transformedSamples(group.qzSignal);
-                            const auto s_qw = transformedSamples(group.qwSignal);
-                            if (!s_qx.isEmpty() && !s_qy.isEmpty() && !s_qz.isEmpty() && !s_qw.isEmpty()) {
-                                qx = s_qx.last().value; qy = s_qy.last().value; qz = s_qz.last().value; qw = s_qw.last().value; ok=true;
-                            }
-                            if (ok) {
-                                orient = QQuaternion(float(qw), float(qx), float(qy), float(qz));
-                                orient.normalize();
-                            }
-                        } else if (group.attitudeMode == "Euler") {
-                            double roll=0,pitch=0,yaw=0; bool ok=false;
-                            const auto s_r = transformedSamples(group.rollSignal);
-                            const auto s_p = transformedSamples(group.pitchSignal);
-                            const auto s_y = transformedSamples(group.yawSignal);
-                            if (!s_r.isEmpty() && !s_p.isEmpty() && !s_y.isEmpty()) {
-                                roll = s_r.last().value; pitch = s_p.last().value; yaw = s_y.last().value; ok=true;
-                            }
-                                if (ok) {
-                                    // Wrap continuous angles first (handles multi-revolution data)
-                                    // This function wraps to [-pi, pi] for radians or [-180, 180] for degrees
-                                    auto wrapToPi = [](double angle) -> double {
-                                        angle = std::fmod(angle + M_PI, 2.0 * M_PI);
-                                        if (angle < 0.0) angle += 2.0 * M_PI;
-                                        return angle - M_PI;
-                                    };
-                                    auto wrapTo180 = [](double angle) -> double {
-                                        angle = std::fmod(angle + 180.0, 360.0);
-                                        if (angle < 0.0) angle += 360.0;
-                                        return angle - 180.0;
-                                    };
-                                    
-                                    // First, wrap assuming radians to detect the actual range
-                                    double roll_rad = wrapToPi(roll);
-                                    double pitch_rad = wrapToPi(pitch);
-                                    double yaw_rad = wrapToPi(yaw);
-                                    
-                                    // Heuristic: if wrapped values are within typical radian range, treat as radians
-                                    double maxAbs = qMax(qAbs(roll_rad), qMax(qAbs(pitch_rad), qAbs(yaw_rad)));
-                                    if (maxAbs <= (M_PI + 1e-9)) {
-                                        // Values are in radians, convert to degrees
-                                        roll  = roll_rad  * 180.0 / M_PI;
-                                        pitch = pitch_rad * 180.0 / M_PI;
-                                        yaw   = yaw_rad   * 180.0 / M_PI;
-                                    } else {
-                                        // Values are in degrees, just wrap them
-                                        roll  = wrapTo180(roll);
-                                        pitch = wrapTo180(pitch);
-                                        yaw   = wrapTo180(yaw);
-                                    }
-                                    
-                                    orient = QQuaternion::fromEulerAngles(float(roll), float(pitch), float(yaw));
-                                    orient.normalize();
-                                }
-                        }
-                        drawAxesHead(p, screenPts.last(), orient, group.headPointSize);
+            // Points will be drawn once below (after lines if present), so avoid double-drawing here.
+            // If lines requested, draw fading polyline using group's line style and dash pattern
+            if (showLines) {
+                for (int i = 0; i < NM - 1; ++i) {
+                    double alphaFrac = double(i) / double(qMax(1, NM - 1)); // 0..1 older->newer
+                    int alpha = int(80 + alphaFrac * 175);                  // range [80,255]
+                    QColor col = group.tailLineColor.isValid() ? group.tailLineColor : group.color;
+                    col.setAlpha(alpha);
+                    int lw = qMax(1, group.tailLineWidth);
+                    QPen pen(col, lw);
+                    // handle dash patterns
+                    if (group.tailLineStyle == "Solid") {
+                        pen.setStyle(Qt::SolidLine);
+                    } else if (group.tailLineStyle == "Dash") {
+                        pen.setStyle(Qt::CustomDashLine);
+                        pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength)});
+                    } else if (group.tailLineStyle == "Double Dash") {
+                        pen.setStyle(Qt::CustomDashLine);
+                        pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength),
+                                            double(group.tailDashLength), double(group.tailGapLength)});
+                    } else if (group.tailLineStyle == "Dash-Dot") {
+                        pen.setStyle(Qt::CustomDashLine);
+                        pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength), 1.0,
+                                            double(group.tailGapLength)});
+                    } else if (group.tailLineStyle == "Dash-Dot-Dot") {
+                        pen.setStyle(Qt::CustomDashLine);
+                        pen.setDashPattern({double(group.tailDashLength), double(group.tailGapLength), 1.0,
+                                            double(group.tailGapLength), 1.0, double(group.tailGapLength)});
                     } else {
-                        drawMarker(p, screenPts.last(), group.headPointStyle, group.headPointSize, headCol);
+                        pen.setStyle(Qt::SolidLine);
                     }
+                    p.setPen(pen);
+                    p.drawLine(screenPts[i], screenPts[i + 1]);
                 }
+            }
 
-                // Label at last point
-                if (show3DGroupNames_) {
-                    p.setPen(QPen(Qt::white));
-                    p.drawText(screenPts.last() + QPointF(8, -8), group.name);
+            // Draw tail markers (excluding the head) only when tail point style is enabled
+            if (showPoints) {
+                for (int i = 0; i < NM - 1; ++i) {
+                    int sz = group.tailPointSize;
+                    QColor col = group.tailPointColor.isValid() ? group.tailPointColor : group.color;
+                    col.setAlpha(200);
+                    drawMarker(p, screenPts[i], group.tailPointStyle, sz, col);
                 }
             }
         }
-    }
+        auto attitude = [&](const QString& id, double& value) {
+            const auto samples = registry_->getSamples(id);
+            auto it = std::upper_bound(samples.cbegin(), samples.cend(), aligned.last().t_ns,
+                                       [](qint64 t, const PlotSignalSample& s) { return t < s.t_ns; });
+            return it != samples.cbegin() && transformValue(id, (it - 1)->value, value);
+        };
+        if (group.headPointStyle != "None") {
+            QColor headCol = group.headColor.isValid() ? group.headColor : group.color;
+            if (group.headPointStyle == "Axes") {
+                QQuaternion orient;
+                if (group.attitudeMode == "Quaternion") {
+                    double qx, qy, qz, qw;
+                    if (attitude(group.qxSignal, qx) && attitude(group.qySignal, qy) && attitude(group.qzSignal, qz) &&
+                        attitude(group.qwSignal, qw))
+                        orient = QQuaternion(qw, qx, qy, qz).normalized();
+                } else if (group.attitudeMode == "Euler") {
+                    double roll, pitch, yaw;
+                    if (attitude(group.rollSignal, roll) && attitude(group.pitchSignal, pitch) &&
+                        attitude(group.yawSignal, yaw)) {
+                        orient = bodyToWorld(roll, pitch, yaw);
+                    }
+                }
+                drawAxesHead(p, screenPts.last(), orient, group.headPointSize);
+            } else {
+                drawMarker(p, screenPts.last(), group.headPointStyle, group.headPointSize, headCol);
+            }
+        }
 
-    // Draw world-aligned inertial axes based on bounding box ranges (minX..maxX etc.).
-    // These axes are defined in world coordinates and their tick marks/labels are projected
-    // into screen space so they stay locked to the inertial frame while remaining readable.
-    
-    // Standard projection for data points (no proportional scaling)
-    auto projectWorld = [&](const QVector3D& v)->QPointF{
-        // Normalize into [-1,1] cube using global min/max (computed above)
-        auto normv_local = [](double val, double lo, double hi){ if (hi - lo <= 0.0) return 0.0; return 2.0 * ( (val - lo) / (hi - lo) ) - 1.0; };
-        QVector3D npt(normv_local(v.x(), minX, maxX), normv_local(v.y(), minY, maxY), normv_local(v.z(), minZ, maxZ));
-        // rotate using quaternion orientation
-        QVector3D r = cameraOrientation_.rotatedVector(npt);
-        float sx = centerX + r.x() * scale / cameraDistance_;
-        float sy = centerY - r.y() * scale / cameraDistance_;
-        return QPointF(sx, sy);
-    };
-    
-    // Calculate scale factors for proportional axes (if enabled)
-    double xScale = 1.0, yScale = 1.0, zScale = 1.0;
-    if (proportionalAxes_) {
-        double xRange = maxX - minX;
-        double yRange = maxY - minY;
-        double zRange = maxZ - minZ;
-        double maxRange = qMax(xRange, qMax(yRange, zRange));
-        if (maxRange > 0.0) {
-            xScale = xRange / maxRange;
-            yScale = yRange / maxRange;
-            zScale = zRange / maxRange;
+        if (show3DGroupNames_) {
+            p.setPen(QPen(Qt::white));
+            p.drawText(screenPts.last() + QPointF(8, -8), group.name);
         }
     }
-    
-    // Projection for axes with proportional scaling applied
-    auto projectWorldAxis = [&](const QVector3D& v)->QPointF{
-        // Normalize into [-1,1] cube using global min/max, then apply proportional scaling
-        auto normv_local = [](double val, double lo, double hi){ if (hi - lo <= 0.0) return 0.0; return 2.0 * ( (val - lo) / (hi - lo) ) - 1.0; };
-        QVector3D npt(normv_local(v.x(), minX, maxX) * xScale, 
-                      normv_local(v.y(), minY, maxY) * yScale, 
-                      normv_local(v.z(), minZ, maxZ) * zScale);
-        // rotate using quaternion orientation
-        QVector3D r = cameraOrientation_.rotatedVector(npt);
-        float sx = centerX + r.x() * scale / cameraDistance_;
-        float sy = centerY - r.y() * scale / cameraDistance_;
-        return QPointF(sx, sy);
-    };
 
     // Axis endpoints in world coordinates (origin at min corner) - always use full ranges
     QVector3D origin(minX, minY, minZ);
@@ -1616,29 +1454,37 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
     };
 
     // Draw ticks and labels for each axis
-    const int desiredTicks = 5;
-    double stepX = niceStep(maxX - minX, desiredTicks);
-    double stepY = niceStep(maxY - minY, desiredTicks);
-    double stepZ = niceStep(maxZ - minZ, desiredTicks);
-
-    auto drawAxisTicks = [&](double lo, double hi, const QVector3D& anchorOffset, const QPointF& pAxisStart, const QPointF& pAxisEnd, const QString& axisName, const QString& userLabel, int tickCountOverride, bool sciFlag){
-        if (!(hi > lo)) return;
-        double worldRange = hi - lo;
-        // Determine desired ticks: override from UI if provided, else base on axis screen length
-        QPointF axisDirScreen = pAxisEnd - pAxisStart;
-        double axisPixelLen = std::hypot(axisDirScreen.x(), axisDirScreen.y());
-        int desiredTicks = (tickCountOverride > 0) ? tickCountOverride : qBound(2, int(axisPixelLen / 80.0), 20);
-        double step = niceStep(worldRange, desiredTicks);
-        // Find first tick value >= lo
-        double first = std::ceil(lo / step) * step;
-        QVector<QPointF> tickPts; QVector<double> tickVals;
-        for (double v = first; v <= hi + 1e-12; v += step) {
+    auto ticksFor = [&](const Axis& axis, int count, QPointF end) {
+        const auto delta = end - p0;
+        const double pixels = std::hypot(delta.x(), delta.y());
+        if (count <= 0) count = qBound(2, int(pixels / 80), 20);
+        const double step = niceStep(axis.span, count);
+        const double first = std::ceil(axis.offset / step) * step;
+        QVector<double> ticks;
+        for (int i = 0; i <= count * 2; ++i) {
+            const double t = first + i * step;
+            if (t > axis.offset + axis.span + step * 1e-8) break;
+            ticks.append(axis.log ? std::pow(10., t) : t);
+        }
+        return ticks;
+    };
+    const auto xTicks = ticksFor(axes[0], tickCountX_, px);
+    const auto yTicks = ticksFor(axes[1], tickCountY_, py);
+    const auto zTicks = ticksFor(axes[2], tickCountZ_, pz);
+    auto drawAxisTicks = [&](const QVector<double>& tickVals, const QVector3D& anchorOffset,
+                             const QPointF& pAxisStart, const QPointF& pAxisEnd, const QString& axisName,
+                             const QString& userLabel, bool sciFlag) {
+        const QPointF axisDirScreen = pAxisEnd - pAxisStart;
+        const double axisPixelLen = std::hypot(axisDirScreen.x(), axisDirScreen.y());
+        const double step = tickVals.size() > 1 ? tickVals[1] - tickVals[0] : 1;
+        QVector<QPointF> tickPts;
+        for (double v : tickVals) {
             QVector3D w(anchorOffset.x(), anchorOffset.y(), anchorOffset.z());
             if (axisName == "X") w.setX(v);
             else if (axisName == "Y") w.setY(v);
             else if (axisName == "Z") w.setZ(v);
             QPointF tp = projectWorldAxis(w);
-            tickPts.append(tp); tickVals.append(v);
+            tickPts.append(tp);
         }
         if (tickPts.isEmpty()) return;
     if (axisPixelLen < 1e-6) return; // axis projects to ~0 pixels: avoid divide-by-zero and skip ticks
@@ -1728,24 +1574,6 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
     
     // Draw 3D grid if enabled (on three faces adjacent to origin corner)
     if (showGrid_) {
-        // Compute tick positions for each axis
-        auto computeTicks = [&](double lo, double hi, int tickCountOverride) -> QVector<double> {
-            QVector<double> ticks;
-            if (!(hi > lo)) return ticks;
-            double worldRange = hi - lo;
-            int desiredTicks = (tickCountOverride > 0) ? tickCountOverride : 5;
-            double step = niceStep(worldRange, desiredTicks);
-            double first = std::ceil(lo / step) * step;
-            for (double v = first; v <= hi + 1e-12; v += step) {
-                ticks.append(v);
-            }
-            return ticks;
-        };
-        
-        QVector<double> xTicks = computeTicks(minX, maxX, tickCountX_);
-        QVector<double> yTicks = computeTicks(minY, maxY, tickCountY_);
-        QVector<double> zTicks = computeTicks(minZ, maxZ, tickCountZ_);
-        
         // Draw grid lines with subtle color
         QPen gridPen(QColor(100, 100, 100), 1);
         p.setPen(gridPen);
@@ -1788,16 +1616,16 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
     }
     
     // xTitle_, yUnitLabel_, zUnitLabel_ are user-defined axis labels
-    drawAxisTicks(minX, maxX, anchor, p0, px, "X", xTitle_, tickCountX_, sciX_);
-    drawAxisTicks(minY, maxY, anchor, p0, py, "Y", yUnitLabel_, tickCountY_, sciY_);
-    drawAxisTicks(minZ, maxZ, anchor, p0, pz, "Z", zUnitLabel_, tickCountZ_, sciZ_);
+    drawAxisTicks(xTicks, anchor, p0, px, "X", xTitle_, sciX_);
+    drawAxisTicks(yTicks, anchor, p0, py, "Y", yUnitLabel_, sciY_);
+    drawAxisTicks(zTicks, anchor, p0, pz, "Z", zUnitLabel_, sciZ_);
 
     // Draw small inertial axes frame in the bottom right corner if enabled
     if (showCornerAxes_)
         drawCornerAxes(p, rect);
     // Draw a small world-origin axes frame if enabled (drawn in scene space so it appears at projected origin)
-    if (showCenterAxes_)
-        drawCenterAxes(p, rect);
+    if (showCenterAxes_ && !xLog_ && !yLog_ && !zLog_)
+        drawCenterAxes(p, rect, projectWorldAxis({}));
     // Camera overlay removed: camera rotation/distance are now shown in the 3D Camera settings panel
 }
 
@@ -1867,49 +1695,13 @@ void PlotCanvas::drawCornerAxes(QPainter& p, const QRect& rect) const {
 }
 
 // Draws a small right-handed XYZ axes frame at the world origin (0,0,0) projected into screen space
-void PlotCanvas::drawCenterAxes(QPainter& p, const QRect& rect) const {
-    // Project world origin using the same projection helper in render3D
-    // We'll recreate the minimal projection logic here (normalized by current min/max ranges)
-    // Determine center and scale matching render3D
-    const float centerX = rect.width() / 2.0f;
-    const float centerY = rect.height() / 2.0f;
-    const float scale = qMin(rect.width(), rect.height()) / 10.0f;
-
-    // Helper to normalize and project a world-space point into screen
-    auto projectWorldLocal = [&](const QVector3D& v)->QPointF{
-        auto normv_local = [](double val, double lo, double hi){ if (hi - lo <= 0.0) return 0.0; return 2.0 * ( (val - lo) / (hi - lo) ) - 1.0; };
-        QVector3D npt(normv_local(v.x(), renderMinX_, renderMaxX_), normv_local(v.y(), renderMinY_, renderMaxY_), normv_local(v.z(), renderMinZ_, renderMaxZ_));
-        QVector3D r = cameraOrientation_.rotatedVector(npt);
-        float sx = centerX + r.x() * scale / cameraDistance_;
-        float sy = centerY - r.y() * scale / cameraDistance_;
-        return QPointF(sx, sy);
+void PlotCanvas::drawCenterAxes(QPainter& p, const QRect& rect, QPointF pOrig) const {
+    const double length = qBound(24.0, double(qMin(rect.width(), rect.height())) * 0.12, 180.0);
+    auto tip = [&](const QVector3D& axis) {
+        const auto r = cameraOrientation_.rotatedVector(axis);
+        return pOrig + length * QPointF(r.x(), -r.y());
     };
-
-    QVector3D worldOrigin(0.0f, 0.0f, 0.0f);
-
-    // Compute normalized origin and its rotated vector
-    auto normv_local = [](double val, double lo, double hi){ if (hi - lo <= 0.0) return 0.0; return 2.0 * ( (val - lo) / (hi - lo) ) - 1.0; };
-    QVector3D nOrigin(normv_local(0.0, renderMinX_, renderMaxX_), normv_local(0.0, renderMinY_, renderMaxY_), normv_local(0.0, renderMinZ_, renderMaxZ_));
-    QVector3D rOrigin = cameraOrientation_.rotatedVector(nOrigin);
-    QPointF pOrig(centerX + rOrigin.x() * scale / cameraDistance_, centerY - rOrigin.y() * scale / cameraDistance_);
-
-    // Desired on-screen pixel length for axes (fraction of canvas short side). Clamp to reasonable range.
-    const double desiredPx = qBound(24.0, double(qMin(rect.width(), rect.height())) * 0.12, 180.0);
-    // delta in normalized rotated space that will project to desiredPx: deltaNorm * (scale/cameraDistance_) == desiredPx
-    const double deltaNorm = desiredPx * cameraDistance_ / scale;
-
-    // Rotated unit axes in normalized space
-    QVector3D dirX = cameraOrientation_.rotatedVector(QVector3D(1.0f, 0.0f, 0.0f));
-    QVector3D dirY = cameraOrientation_.rotatedVector(QVector3D(0.0f, 1.0f, 0.0f));
-    QVector3D dirZ = cameraOrientation_.rotatedVector(QVector3D(0.0f, 0.0f, 1.0f));
-
-    QVector3D rTipX = rOrigin + dirX * float(deltaNorm);
-    QVector3D rTipY = rOrigin + dirY * float(deltaNorm);
-    QVector3D rTipZ = rOrigin + dirZ * float(deltaNorm);
-
-    QPointF px(centerX + rTipX.x() * scale / cameraDistance_, centerY - rTipX.y() * scale / cameraDistance_);
-    QPointF py(centerX + rTipY.x() * scale / cameraDistance_, centerY - rTipY.y() * scale / cameraDistance_);
-    QPointF pz(centerX + rTipZ.x() * scale / cameraDistance_, centerY - rTipZ.y() * scale / cameraDistance_);
+    const QPointF px = tip({1,0,0}), py = tip({0,1,0}), pz = tip({0,0,1});
 
     // Draw lines with slimmer pen so they don't dominate
     QPen pen;

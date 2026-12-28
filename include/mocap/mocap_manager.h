@@ -35,6 +35,7 @@
 #ifndef MOCAP_MANAGER_H
 #define MOCAP_MANAGER_H
 
+#include "mavlink_communication/source_selection.h"
 #include <QWidget>
 #include <QNetworkInterface>
 #include <QDateTime>
@@ -45,10 +46,10 @@
 #include <QMutex>
 #include <QByteArray>
 
-#include "threads.h"
+#include "general/threads.h"
 #include "optitrack.hpp"
 #include "hardware_io/generic_port.h"
-#include "settings.h"
+#include "general/settings.h"
 #include <QElapsedTimer>
 #include <QPlainTextEdit>
 #include <QLineEdit>
@@ -56,6 +57,8 @@
 #include <QTreeWidgetItem>
 #include <QCheckBox>
 #include <QTimer>
+#include <QWaitCondition>
+#include <atomic>
 
 class QTreeWidget;
 
@@ -67,15 +70,13 @@ class mocap_relay_thread;
 class mocap_data_t: public optitrack_message_t
 {
 public:
+    quint64 sequence = 0;
     uint64_t time_ms;
     double roll;
     double pitch;
     double yaw;
     double freq_hz = 0.0; // smoothed incoming frame rate for this ID
 
-    QString get_QString(void);
-    bool equals(const mocap_data_t& other) const;
-private:
 };
 
 class mocap_data_aggegator : public QObject
@@ -91,6 +92,7 @@ public slots:
 
     QVector<int> get_ids(void);
     bool get_frame(int frame_id, mocap_data_t &frame);
+    void wait_for_update(quint64 &revision);
 
 signals:
     void frame_ids_updated(QVector<int> frame_ids);
@@ -100,6 +102,8 @@ private slots:
     void cleanup_stale_frames();
 
 private:
+    QWaitCondition changed_;
+    quint64 revision_ = 0;
     QVector<int> frame_ids_;
     QVector<mocap_data_t> frames_;
     QHash<int, int> frame_id_to_index_; // Maps frame ID to index in frames_ vector
@@ -112,7 +116,7 @@ class mocap_thread : public generic_thread
 {
     Q_OBJECT
 public:
-    explicit mocap_thread(QObject* parent, generic_thread_settings *new_settings, mocap_settings *mocap_new_settings);
+    explicit mocap_thread(QObject* parent, generic_thread_settings *new_settings);
     ~mocap_thread();
 
     void update_settings(mocap_settings* settings_in_);
@@ -142,7 +146,7 @@ private:
 
     // std::vector<optitrack_message_t> incomingMessages;
 
-    bool has_received_data_ = false;  // set when first frame arrives
+    std::atomic_bool has_received_data_{false};  // set when first frame arrives
     mocap_optitrack* optitrack = nullptr;
     mocap_settings mocap_settings_;
 };
@@ -190,7 +194,7 @@ private:
     QByteArray pack_most_recent_msg(mocap_data_t data);
     mocap_relay_settings* relay_settings = nullptr;
     mocap_data_aggegator** mocap_data_ptr = nullptr;
-    mocap_data_t previous_data;
+    quint64 initialSequence_ = 0;
 };
 
 
@@ -251,6 +255,7 @@ signals:
     void reset_visuals(void);
     // bool get_data(mocap_data_t& buff, int ID);
     QVector<QString> get_port_names(void);
+    source_selection::Target preferred_target(int system, int component);
     QVector<uint8_t> get_sysids(void);
     QVector<mavlink_enums::mavlink_component_id> get_compids(uint8_t sysid);
 
@@ -304,8 +309,6 @@ private slots:
     void on_tableWidget_mocap_relay_itemSelectionChanged();
 
 private:
-    QString get_relay_status_info();
-    // QMutex* mutex;
     Ui::mocap_manager *ui;
 
     mocap_thread* mocap_thread_ = nullptr;

@@ -62,7 +62,7 @@ public:
     // Draws a small inertial axes frame in the bottom right corner (3D mode)
     void drawCornerAxes(QPainter& p, const QRect& rect) const;
     // Draws a small inertial axes frame centered at world origin (0,0,0)
-    void drawCenterAxes(QPainter& p, const QRect& rect) const;
+    void drawCenterAxes(QPainter& p, const QRect& rect, QPointF pOrig) const;
     void setShowCornerAxes(bool show) { showCornerAxes_ = show; update(); }
     bool showCornerAxes() const { return showCornerAxes_; }
 
@@ -159,36 +159,12 @@ public:
     bool isPaused() const { return paused_; }
 
     // 3D plotting
-    void setGroups3D(const QVector<Plot3DGroup>& groups) {
-        // If there were no enabled groups before and now there is at least one,
-        // trigger auto-range so newly shown content is fit to view.
-        bool hadAnyEnabled = false;
-        for (const auto& g : groups3D_) { if (g.enabled) { hadAnyEnabled = true; break; } }
-
-        groups3D_ = groups;
-
-        // Only repaint if in 3D mode and at least one group is enabled.
-        if (mode_ == Mode3D) {
-            bool anyGroupEnabled = false;
-            for (const auto& g : groups3D_) { if (g.enabled) { anyGroupEnabled = true; break; } }
-            if (anyGroupEnabled) {
-                update();
-                if (!hadAnyEnabled) {
-                    // first time showing 3D content, auto-range camera
-                    autoRangeCamera();
-                }
-            }
-        }
-    }
-
-    // Auto-range the 3D camera to fit currently visible content. Returns true if
-    // the camera distance was updated, false if there was no data to range.
-    bool autoRangeCamera();
+    void setGroups3D(const QVector<Plot3DGroup>& groups);
+    void setFollowGroup(const QString& name);
+    void autoRangeCamera();
 
     // Camera controls for 3D (quaternion-based internally)
-    void setCameraOrientation(const QQuaternion& orientation);
     void setCameraDistance(float distance);
-    QQuaternion cameraOrientation() const { return cameraOrientation_; }
     float cameraDistance() const { return cameraDistance_; }
     
     // UI helpers: convert between quaternion and Euler angles (roll, pitch, yaw)
@@ -209,6 +185,7 @@ public slots:
     void requestRepaint();
 
 signals:
+    void groupsChanged(const QStringList& names);
     // Emitted when the camera parameters change (quaternion orientation, distance)
     void cameraChanged(const QQuaternion& orientation, float distance);
     // Emitted when auto-scaling is enabled and the visible range changes
@@ -243,11 +220,6 @@ private:
     double xMin_ = -1.0, xMax_ = 1.0;
     bool xLog_ = false;
 
-    // Last used ranges from the most recent 3D render (used for projecting world-space points)
-    double renderMinX_ = -1.0, renderMaxX_ = 1.0;
-    double renderMinY_ = -1.0, renderMaxY_ = 1.0;
-    double renderMinZ_ = -1.0, renderMaxZ_ = 1.0;
-
     // Z-axis settings (for 3D plotting)
     bool zAutoExpand_ = true; // allow outward growth
     bool zAutoShrink_ = true; // allow inward tightening
@@ -280,7 +252,6 @@ private:
     bool transformValue(const QString& id, double x, double& yOut) const; // returns true if valid
     struct GroupSample { qint64 t_ns; QVector3D position; };
     QVector<GroupSample> groupSamples(const Plot3DGroup& group) const;
-    QVector<PlotSignalSample> transformedSamples(const QString& id) const;
     void render3D(QPainter& p, const QRect& rect);
 
     // visuals
@@ -313,12 +284,8 @@ private:
     QPoint dragOffset_;
 
     // Track last auto ranges to avoid redundant signals
-    double lastAutoXMin_ = std::numeric_limits<double>::quiet_NaN();
-    double lastAutoXMax_ = std::numeric_limits<double>::quiet_NaN();
     double lastAutoYMin_ = std::numeric_limits<double>::quiet_NaN();
     double lastAutoYMax_ = std::numeric_limits<double>::quiet_NaN();
-    double lastAutoZMin_ = std::numeric_limits<double>::quiet_NaN();
-    double lastAutoZMax_ = std::numeric_limits<double>::quiet_NaN();
 
     // Default color palette for auto-assignment
     QVector<QColor> paletteColors_;
@@ -334,6 +301,10 @@ private:
     // Quaternion orientation - THE canonical representation. No Euler angle storage.
     // All rotations are applied directly to this quaternion to avoid gimbal lock.
     QQuaternion cameraOrientation_ = QQuaternion::fromEulerAngles(-176.0f, -115.0f, 77.0f);
+    QPointF pan_;
+    bool panning_ = false;
+    bool fitPending_ = true;
+    QString followGroup_;
     QPoint lastMousePos_;
     bool mousePressed_ = false;
     // Arcball visualization and mapping parameters

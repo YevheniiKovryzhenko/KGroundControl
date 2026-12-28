@@ -14,7 +14,7 @@
 
 #define MAVLINK_USE_MESSAGE_INFO
 #include "all/mavlink.h"
-#include "settings.h"
+#include "general/settings.h"
 
 class log_manager {
 public:
@@ -45,6 +45,7 @@ public:
         uint8_t direction_value = static_cast<uint8_t>(io_direction::incoming);
         QString port_name;
         QString topic_name;
+        QByteArray raw_bytes;
         mavlink_message_t message{};
     };
 
@@ -60,15 +61,13 @@ private:
 
     void writer_loop();
 
-    // Outgoing parser state (for raw byte streams from write_to_port)
-    QMutex outgoing_parse_mutex_;
-    QHash<QString, mavlink_status_t> outgoing_parse_status_;
-
     std::atomic_bool enabled_fast_{false};
 
     std::mutex state_mutex_;
     std::condition_variable state_cv_;
     std::deque<packet_record> queue_;
+    size_t queued_bytes_ = 0;
+    size_t dropped_ = 0;
 
     bool stop_requested_ = false;
     bool config_dirty_ = true;

@@ -2,23 +2,202 @@
 #include "ui_plotting_manager.h"
 #include "plot/plot_signal_registry.h"
 #include "plot/plot_canvas.h"
-#include "plot/sci_doublespinbox.h"
 #include "plot/create_3d_group_dialog.h"
-#include <QPointer>
-#include <QDialog>
 #include <QColorDialog>
+#include <QApplication>
+#include <QMouseEvent>
+#include <functional>
 #include <QGroupBox>
-#include <QColor>
 #include <QLabel>
-#include <QHBoxLayout>
-#include <QVBoxLayout>
 #include <QScrollBar>
-#include "plot/create_3d_group_dialog.h"
-#include <QPointer>
-#include <QDialog>
-#include <QColorDialog>
-#include <QGroupBox>
-#include <QColor>
+#include <QScopedValueRollback>
+#include <QSignalBlocker>
+#include <QVBoxLayout>
+
+// Axis limits accept scientific notation in both plot modes.
+class SciDoubleSpinBox final : public QDoubleSpinBox {
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+
+    void setScientific(bool on)
+    {
+        if (scientific_ == on) return;
+        scientific_ = on;
+        const QSignalBlocker block(this);
+        setValue(value());
+        update();
+    }
+
+protected:
+    QString textFromValue(double value) const override
+    {
+        return scientific_ ? QString::number(value, 'E', 3) : QDoubleSpinBox::textFromValue(value);
+    }
+
+    double valueFromText(const QString &text) const override
+    {
+        bool ok = false;
+        const double value = text.toDouble(&ok);
+        return ok ? value : QDoubleSpinBox::valueFromText(text);
+    }
+
+private:
+    bool scientific_ = false;
+};
+
+namespace {
+constexpr int BranchKey = Qt::UserRole + 1;
+
+// A tree caches row heights. Refresh the hint after nested layouts have
+// processed visibility changes, including changes made while collapsed.
+class SettingsPanel final : public QWidget {
+public:
+    SettingsPanel(QTreeWidget *tree, QTimer *relayout)
+        : QWidget(tree), tree_(tree), relayout_(relayout)
+    {
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+
+    QTreeWidgetItem *attach(QTreeWidgetItem *section)
+    {
+        layout()->setAlignment(Qt::AlignTop);
+        auto *item = new QTreeWidgetItem(section);
+        item->setFirstColumnSpanned(true);
+        tree_->setItemWidget(item, 0, this);
+        index_ = tree_->indexFromItem(item);
+        syncHeight();
+        return item;
+    }
+
+protected:
+    bool event(QEvent *event) override
+    {
+        const bool handled = QWidget::event(event);
+        if (event->type() == QEvent::LayoutRequest || event->type() == QEvent::Show ||
+            (event->type() == QEvent::Resize && hasHeightForWidth()))
+            syncHeight();
+        return handled;
+    }
+
+private:
+    void syncHeight()
+    {
+        if (!index_.isValid()) return;
+        const int height = hasHeightForWidth() ? heightForWidth(width()) : sizeHint().height();
+        auto *item = tree_->itemFromIndex(index_);
+        if (item->sizeHint(0).height() == height) return;
+
+        setFixedHeight(height);
+        item->setSizeHint(0, QSize(1, height));
+        relayout_->start();
+    }
+
+    QTreeWidget *tree_;
+    QTimer *relayout_;
+    QPersistentModelIndex index_;
+};
+
+// Reordering stays within a branch so dragging cannot change a signal's source.
+class SignalTree final : public QTreeWidget {
+public:
+    using QTreeWidget::QTreeWidget;
+    std::function<void()> reordered;
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override {
+        QTreeWidget::mousePressEvent(event);
+        start_ = event->position().toPoint();
+        const auto index = indexAt(start_);
+        dragging_ = event->button() == Qt::LeftButton && index.column() == 0 &&
+                    index.data(Qt::UserRole).isValid();
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override {
+        if (!dragging_ || !(event->buttons() & Qt::LeftButton))
+            return QTreeWidget::mouseMoveEvent(event);
+        const auto pos = event->position().toPoint();
+        if ((pos - start_).manhattanLength() < QApplication::startDragDistance()) return;
+        auto* from = currentItem();
+        auto* to = itemAt(pos);
+        if (!from || !to || from == to || !from->isSelected() ||
+            from->parent() != to->parent() || !to->data(0, Qt::UserRole).isValid()) return;
+
+        auto* parent = from->parent() ? from->parent() : invisibleRootItem();
+        const int old = parent->indexOfChild(from);
+        const int target = parent->indexOfChild(to);
+        const QSignalBlocker block(this);
+        parent->insertChild(target, parent->takeChild(old));
+        setCurrentItem(from);
+        scrollToItem(from);
+        reordered();
+    }
+
+private:
+    QPoint start_;
+    bool dragging_ = false;
+};
+
+QStringList signalPath(const PlotSignalDef& def) {
+    auto path = def.id.split('/');
+    const auto& label = def.label;
+    if (path.first() == "mavlink" && path.size() >= 5) {
+        const QString prefix = QString("MAVLink | %1/%2 ").arg(path[1], path[2]);
+        const QString suffix = "." + path.last();
+        QString message = path[3];
+        if (label.startsWith(prefix) && label.endsWith(suffix))
+            message = label.mid(prefix.size(), label.size() - prefix.size() - suffix.size());
+        path[0] = "MAVLink";
+        path[1].prepend("System ");
+        path[2].prepend("Component ");
+        if (path.size() >= 7 && path[4] == "array") {
+            path[3] = "DEBUG_FLOAT_ARRAY";
+            path[4] = "Arrays";
+            path[5] = message.contains('[') ? message.section('[', 1).chopped(1) : path[5];
+        } else {
+            path[3] = message;
+        }
+    } else if (path.first() == "mocap" && path.size() >= 3) {
+        const QString prefix = "Mocap | " + path[1] + " ";
+        path[0] = "Mocap";
+        path[1].prepend("Frame ");
+        static const QHash<QString, QString> sections = {
+            {"pos", "Position"}, {"quat", "Quaternion"}, {"euler", "Euler angles"},
+            {"common", "Common"}, {"queue", "Queue depth"}
+        };
+        for (int i = 2; i < path.size() - 1; ++i) path[i] = sections.value(path[i], path[i]);
+        if (label.startsWith(prefix)) path.last() = label.mid(prefix.size());
+    } else if (path.first() == "remote_control" && path.size() == 3) {
+        const QString prefix = "Remote Control | ";
+        const QString suffix = "." + path.last();
+        path[0] = "Remote Control";
+        if (label.startsWith(prefix) && label.endsWith(suffix))
+            path[1] = label.mid(prefix.size(), label.size() - prefix.size() - suffix.size());
+    } else if (!label.isEmpty()) {
+        path.last() = label;
+    }
+    return path;
+}
+
+QTreeWidgetItem* signalParent(QTreeWidgetItem* parent, QHash<QString, QTreeWidgetItem*>& branches,
+                              const QString& id, const QStringList& titles, int group = -1) {
+    int slash = -1;
+    for (int i = 0; i + 1 < titles.size(); ++i) {
+        slash = id.indexOf('/', slash + 1);
+        const auto key = id.left(slash + 1);
+        auto*& branch = branches[key];
+        if (!branch) {
+            branch = new QTreeWidgetItem(parent);
+            branch->setData(0, BranchKey, key);
+            if (group >= 0) branch->setData(0, Qt::UserRole, group);
+            branch->setFlags(Qt::ItemIsEnabled);
+            branch->setExpanded(true);
+        }
+        branch->setText(0, titles[i]);
+        parent = branch;
+    }
+    return parent;
+}
+}
 
 // Constructor / Destructor
 PlottingManager::PlottingManager(QWidget* parent)
@@ -34,6 +213,7 @@ PlottingManager::PlottingManager(QWidget* parent)
         // Left (index 0) gets lower priority, right (index 1) grows more
         ui->splitter->setStretchFactor(0, 1);
         ui->splitter->setStretchFactor(1, 5);
+        ui->splitter->setSizes({340, 720});
     }
 
     // Initialize registry and hand it to the canvas
@@ -92,92 +272,15 @@ PlottingManager::~PlottingManager()
 
 void PlottingManager::setup3DGroupsTree() {
     auto* tree = ui->tree3DGroups;
-    // Ensure the tree can grow: override any UI-imposed maximum height so it can expand
-    tree->setMaximumHeight(QWIDGETSIZE_MAX);
-    tree->setMinimumHeight(0);
-    tree->setColumnWidth(0, 120); // Name column (initial)
-    tree->setColumnWidth(1, 40);  // Enable column
-    tree->setColumnWidth(2, 40);  // Delete column
-    // Prefer the name column to take remaining space; smaller columns sized to contents
-    // Column sizing: first column stretches, others allow shrinking to content
-    // Column sizing: first column stretches; En. and Del. are auto-sized then fixed
-    tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    tree->setIndentation(14);
     tree->header()->setStretchLastSection(false);
-    tree->setSelectionMode(QAbstractItemView::SingleSelection);
-
-    // Prefer the name column to take remaining space; smaller columns sized to contents
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-
-    // Initially hide 3D groups (shown only in 3D mode)
-    tree->setVisible(false);
-
-    // Add group button (in header area)
-    auto* headerWidget = new QWidget();
-    auto* headerLayout = new QHBoxLayout(headerWidget);
-    headerLayout->setContentsMargins(0, 0, 0, 0);
-    headerLayout->setSpacing(6);
-
-    // Compact label on the left and add button aligned to the right
-    auto* lblHeader = new QLabel("3D Groups", headerWidget);
-    lblHeader->setObjectName("lblHeader3DGroups");
-    lblHeader->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    auto* btnAddGroup = new QToolButton(headerWidget);
-    btnAddGroup->setText("+");
-    btnAddGroup->setToolTip("Add new 3D group");
-
-    headerLayout->addWidget(lblHeader);
-    headerLayout->addWidget(btnAddGroup, 0, Qt::AlignRight);
-
-    // Make header take minimal vertical space
-    headerWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-
-    // Insert the header widget above the tree
-    auto* parentLayout = qobject_cast<QVBoxLayout*>(ui->scrollBottomContents->layout());
-    // Allow the scroll contents to expand so child widgets (the tree) can grow vertically
-    ui->scrollBottomContents->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    if (parentLayout) {
-        // Find the position of the 3D groups label
-        int labelIndex = -1;
-        for (int i = 0; i < parentLayout->count(); ++i) {
-            auto* item = parentLayout->itemAt(i);
-            if (item->widget() == ui->lbl3DGroups) {
-                labelIndex = i;
-                break;
-            }
-        }
-        if (labelIndex >= 0) {
-            // Remove the old label widget (we replace it with a compact header row)
-            auto* oldLbl = qobject_cast<QWidget*>(parentLayout->itemAt(labelIndex)->widget());
-            if (oldLbl) {
-                parentLayout->removeWidget(oldLbl);
-                oldLbl->deleteLater();
-            }
-            // Insert header at the same position and ensure it takes minimal vertical space
-            parentLayout->insertWidget(labelIndex, headerWidget);
-            // Keep header aligned to top and minimal height
-            parentLayout->setAlignment(headerWidget, Qt::AlignTop);
-            headerWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-            headerWidget->setVisible(false); // start hidden because default plot mode is 2D
-
-            // Give the tree (which will be directly after the header) the remaining stretch
-            // Find index of tree (should be labelIndex+1 after insert)
-            int treeIndex = labelIndex + 1;
-            if (treeIndex < parentLayout->count()) {
-                parentLayout->setStretch(labelIndex, 0);
-                parentLayout->setStretch(treeIndex, 1);
-            }
-        }
-    }
-
-    // Ensure the tree expands to fill vertical space below the header
-    tree->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    tree->setSelectionMode(QAbstractItemView::SingleSelection);
+    for (auto* widget : QList<QWidget*>{ui->groupsHeader, ui->lblPlotMode, ui->lblSettings, ui->lblSignals})
+        widget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
     // Connect add group button
-    connect(btnAddGroup, &QToolButton::clicked, this, [this]{
+    connect(ui->btnAddGroup, &QToolButton::clicked, this, [this]{
         Create3DGroupDialog dialog(registry_->listSignals(), this);
         // Compute a unique default group name like "Group 1", "Group 2", ...
         int idx = 1;
@@ -229,56 +332,6 @@ void PlottingManager::setup3DGroupsTree() {
         }
     });
 
-    // Capture the specific widgets we need by value so the lambda doesn't dereference `ui` (which
-    // has been observed to be invalid in rare crash reports). Keeping `this` as the receiver still
-    // ensures the connection is auto-disconnected when the object is destroyed.
-    {
-    QPointer<QComboBox> cmbPlotMode = ui->cmbPlotMode;
-    // old lbl3DGroups removed; don't capture it
-    QPointer<QTreeWidget> tree3DGroups = ui->tree3DGroups;
-    QPointer<QListWidget> listSignals = ui->listSignals;
-    QPointer<QLabel> lblSignals = ui->lblSignals;
-    QPointer<QWidget> scrollBottomContents = ui->scrollBottomContents;
-
-        connect(cmbPlotMode, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [tree3DGroups, listSignals, lblSignals, scrollBottomContents](int index){
-                bool is3D = (index == 1); // 1 = 3D mode
-                if (tree3DGroups) tree3DGroups->setVisible(is3D);
-
-                if (listSignals) listSignals->setVisible(!is3D);
-                if (lblSignals) lblSignals->setVisible(!is3D);
-                // Also hide the treeSignals (replacement widget) when in 3D
-                if (scrollBottomContents) {
-                    if (auto* tree = scrollBottomContents->findChild<QTreeWidget*>("treeSignals")) {
-                        tree->setVisible(!is3D);
-                    }
-                }
-
-                // Find and hide/show the 3D header widget (label+add) by looking for lblHeader3DGroups
-                if (scrollBottomContents) {
-                    if (auto* headerLbl = scrollBottomContents->findChild<QLabel*>("lblHeader3DGroups")) {
-                        if (auto* parent = qobject_cast<QWidget*>(headerLbl->parentWidget())) {
-                            parent->setVisible(is3D);
-                        }
-                    }
-                    // Also enforce stretch factors so the tree expands when visible
-                    if (auto* layout = qobject_cast<QVBoxLayout*>(scrollBottomContents->layout())) {
-                        // find index of header and tree and set stretches
-                        int headerIdx = -1, treeIdx = -1;
-                        for (int i = 0; i < layout->count(); ++i) {
-                            if (layout->itemAt(i)->widget() && layout->itemAt(i)->widget()->findChild<QLabel*>("lblHeader3DGroups")) headerIdx = i;
-                            if (layout->itemAt(i)->widget() && qobject_cast<QTreeWidget*>(layout->itemAt(i)->widget())) {
-                                if (layout->itemAt(i)->widget()->objectName() == "tree3DGroups") treeIdx = i;
-                            }
-                        }
-                        if (treeIdx >= 0) {
-                            for (int i = 0; i < layout->count(); ++i) layout->setStretch(i, 0);
-                            layout->setStretch(treeIdx, is3D ? 1 : 0);
-                        }
-                    }
-                }
-        });
-    }
 }
 
 void PlottingManager::connectSignals() {
@@ -313,6 +366,8 @@ void PlottingManager::connectSignals() {
         } else {
             // 3D: only update when either Expand or Shrink is enabled for 3D
             if (!(checkYAutoExpand3D && checkYAutoExpand3D->isChecked()) && !(checkYAutoShrink3D && checkYAutoShrink3D->isChecked())) return;
+            ySettings3D_.minVal = mn;
+            ySettings3D_.maxVal = mx;
             if (doubleYMin3D) { doubleYMin3D->blockSignals(true); doubleYMin3D->setValue(mn); doubleYMin3D->blockSignals(false); }
             if (doubleYMax3D) { doubleYMax3D->blockSignals(true); doubleYMax3D->setValue(mx); doubleYMax3D->blockSignals(false); }
         }
@@ -324,6 +379,8 @@ void PlottingManager::connectSignals() {
         const int mode = ui->cmbPlotMode ? ui->cmbPlotMode->currentIndex() : 0; // 0=2D, 1=3D
         if (mode == 1) { // Only update for 3D mode
             if (!(checkXAutoExpand && checkXAutoExpand->isChecked()) && !(checkXAutoShrink && checkXAutoShrink->isChecked())) return;
+            xSettings3D_.minVal = mn;
+            xSettings3D_.maxVal = mx;
             if (doubleXMin) { doubleXMin->blockSignals(true); doubleXMin->setValue(mn); doubleXMin->blockSignals(false); }
             if (doubleXMax) { doubleXMax->blockSignals(true); doubleXMax->setValue(mx); doubleXMax->blockSignals(false); }
         }
@@ -335,6 +392,8 @@ void PlottingManager::connectSignals() {
         const int mode = ui->cmbPlotMode ? ui->cmbPlotMode->currentIndex() : 0; // 0=2D, 1=3D
         if (mode == 1) { // Only update for 3D mode
             if (!(checkZAutoExpand && checkZAutoExpand->isChecked()) && !(checkZAutoShrink && checkZAutoShrink->isChecked())) return;
+            zSettings3D_.minVal = mn;
+            zSettings3D_.maxVal = mx;
             if (doubleZMin) { doubleZMin->blockSignals(true); doubleZMin->setValue(mn); doubleZMin->blockSignals(false); }
             if (doubleZMax) { doubleZMax->blockSignals(true); doubleZMax->setValue(mx); doubleZMax->blockSignals(false); }
         }
@@ -404,14 +463,20 @@ void PlottingManager::connectSignals() {
 
 void PlottingManager::buildSettingsTree() {
     auto* tree = ui->treeSettings;
+    // Reposition the other embedded panels once after all row heights settle.
+    auto *relayout = new QTimer(tree);
+    relayout->setSingleShot(true);
+    connect(relayout, &QTimer::timeout, tree, &QTreeWidget::doItemsLayout);
+
     // Single helper to create a horizontal label + control row used throughout this function.
-    auto makeRow = [](QWidget* parent, const QString& label, QWidget* control) -> QWidget* {
+    const int labelWidth = fontMetrics().horizontalAdvance(tr("Max Plot Rate (Hz):"));
+    auto makeRow = [labelWidth](QWidget* parent, const QString& label, QWidget* control) -> QWidget* {
         auto* row = new QWidget(parent);
         auto* h = new QHBoxLayout(row);
         h->setContentsMargins(0,0,0,0);
         h->setSpacing(8);
         auto* lbl = new QLabel(label, row);
-        lbl->setMinimumWidth(120);
+        lbl->setMinimumWidth(labelWidth);
         h->addWidget(lbl);
         h->addWidget(control, 1);
         return row;
@@ -437,7 +502,6 @@ void PlottingManager::buildSettingsTree() {
         sec->setExpanded(false);
         // Style like Inspector's expandable headers (gray background) and disable selection highlight via NoSelection mode
         sec->setBackground(0, sectionBrush);
-        tree->addTopLevelItem(sec);
         return sec;
     };
 
@@ -446,7 +510,7 @@ void PlottingManager::buildSettingsTree() {
     // Plot Update section (first)
     QTreeWidgetItem* upsec = addSection("Plot Update");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
@@ -470,12 +534,7 @@ void PlottingManager::buildSettingsTree() {
         v->addWidget(chkForceUpdate);
         v->addWidget(chkPause);
         v->addWidget(btnClear);
-        auto* it = new QTreeWidgetItem(upsec);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
+        cont->attach(upsec);
         // Wiring
         connect(btnClear, &QToolButton::clicked, this, [this]{ registry_->clearAllSamplesAndResetEpoch(); });
         connect(chkPause, &QCheckBox::toggled, this, [this](bool on){
@@ -509,57 +568,41 @@ void PlottingManager::buildSettingsTree() {
     // 3D Camera section (shown only in 3D mode)
     camera3DSection = addSection("3D Camera");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
 
         // Roll (rotation around X-axis / longitudinal)
-        auto* rollLayout = new QHBoxLayout();
-        rollLayout->addWidget(new QLabel("Roll:", cont));
         auto* spinRoll = new QSpinBox(cont);
         spinRoll->setRange(-180, 180);
         spinRoll->setValue(-115);
         spinRoll->setSuffix("°");
         spinRoll->setToolTip("Roll angle (rotation around X/longitudinal axis)");
-        rollLayout->addWidget(spinRoll);
-        rollLayout->addStretch(1);
-        v->addLayout(rollLayout);
+        v->addWidget(makeRow(cont, "Roll:", spinRoll));
 
         // Pitch (rotation around Y-axis / lateral)
-        auto* pitchLayout = new QHBoxLayout();
-        pitchLayout->addWidget(new QLabel("Pitch:", cont));
         auto* spinPitch = new QSpinBox(cont);
         spinPitch->setRange(-180, 180);
         spinPitch->setValue(77);
         spinPitch->setSuffix("°");
         spinPitch->setToolTip("Pitch angle (rotation around Y/lateral axis)");
-        pitchLayout->addWidget(spinPitch);
-        pitchLayout->addStretch(1);
-        v->addLayout(pitchLayout);
+        v->addWidget(makeRow(cont, "Pitch:", spinPitch));
 
         // Yaw (rotation around Z-axis / vertical)
-        auto* yawLayout = new QHBoxLayout();
-        yawLayout->addWidget(new QLabel("Yaw:", cont));
         auto* spinYaw = new QSpinBox(cont);
         spinYaw->setRange(-180, 180);
         spinYaw->setValue(-176);
         spinYaw->setSuffix("°");
         spinYaw->setToolTip("Yaw angle (rotation around Z/vertical axis)");
-        yawLayout->addWidget(spinYaw);
-        yawLayout->addStretch(1);
-        v->addLayout(yawLayout);
+        v->addWidget(makeRow(cont, "Yaw:", spinYaw));
 
         // Distance
-        auto* distLayout = new QHBoxLayout();
-        distLayout->addWidget(new QLabel("Distance:", cont));
         auto* spinDist = new QDoubleSpinBox(cont);
         spinDist->setRange(0.1, 20.0);
         spinDist->setValue(0.35);
         spinDist->setSingleStep(0.5);
-        distLayout->addWidget(spinDist);
-        distLayout->addStretch(1);
-        v->addLayout(distLayout);
+        v->addWidget(makeRow(cont, "Distance:", spinDist));
 
         // Initialize camera orientation from spinbox values (convert Euler to quaternion internally)
         ui->plotCanvas->setCameraFromEuler(
@@ -580,29 +623,50 @@ void PlottingManager::buildSettingsTree() {
         v->addWidget(arcballRow);
 
         // Arcball radius and sensitivity
-        auto* arcParams = new QWidget(cont);
-        auto* apL = new QHBoxLayout(arcParams); apL->setContentsMargins(0,0,0,0);
-        auto* lblRadius = new QLabel("Radius:", arcParams); lblRadius->setMinimumWidth(70);
-        auto* spinRadius = new QDoubleSpinBox(arcParams); spinRadius->setRange(0.05, 1.0); spinRadius->setSingleStep(0.05); spinRadius->setDecimals(2); spinRadius->setValue(0.5);
+        auto *spinRadius = new QDoubleSpinBox(cont);
+        spinRadius->setRange(0.05, 1.0);
+        spinRadius->setSingleStep(0.05);
+        spinRadius->setValue(0.5);
         spinRadius->setToolTip("Arcball radius as fraction of the smaller canvas dimension (0.05..1.0)");
-        auto* lblSens = new QLabel("Sensitivity:", arcParams); lblSens->setMinimumWidth(90);
-        auto* spinSens = new QDoubleSpinBox(arcParams); spinSens->setRange(0.01, 10.0); spinSens->setSingleStep(0.1); spinSens->setDecimals(2); spinSens->setValue(1.0);
+        auto *spinSens = new QDoubleSpinBox(cont);
+        spinSens->setRange(0.01, 10.0);
+        spinSens->setSingleStep(0.1);
+        spinSens->setValue(1.0);
         spinSens->setToolTip("Multiplier for rotation speed produced by mouse drags (higher = faster)");
-        apL->addWidget(lblRadius); apL->addWidget(spinRadius); apL->addSpacing(8); apL->addWidget(lblSens); apL->addWidget(spinSens); apL->addStretch(1);
-        v->addWidget(arcParams);
+        v->addWidget(makeRow(cont, "Radius:", spinRadius));
+        v->addWidget(makeRow(cont, "Sensitivity:", spinSens));
 
-        // Reset button
+        auto *target = new QComboBox(cont);
+        target->addItem(tr("Scene center"));
+        target->setToolTip(tr("Follow the latest position of a group"));
+        v->addWidget(makeRow(cont, "Target:", target));
+        connect(ui->plotCanvas, &PlotCanvas::groupsChanged, target, [target](const QStringList& names) {
+            const auto selected = target->currentData();
+            QSignalBlocker block(target);
+            target->clear();
+            target->addItem(tr("Scene center"));
+            for (const auto& name : names) target->addItem(tr("Follow %1").arg(name), name);
+            target->setCurrentIndex(qMax(0, target->findData(selected)));
+        });
+        connect(target, &QComboBox::currentIndexChanged, this, [this, target] {
+            ui->plotCanvas->setFollowGroup(target->currentData().toString());
+        });
+        auto *buttons = new QHBoxLayout;
+        v->addLayout(buttons);
+        auto *fit = new QToolButton(cont);
+        fit->setText(tr("Fit view"));
+        buttons->addWidget(fit);
+        connect(fit, &QToolButton::clicked, ui->plotCanvas, &PlotCanvas::autoRangeCamera);
         auto* btnReset = new QToolButton(cont);
         btnReset->setText("Reset Camera");
         btnReset->setToolTip("Reset camera to default position");
-        v->addWidget(btnReset);
+        buttons->addWidget(btnReset);
+        buttons->addStretch();
+        auto *hint = new QLabel(tr("Drag to rotate · Shift-drag to pan · Scroll to zoom"), cont);
+        hint->setWordWrap(true);
+        v->addWidget(hint);
 
-        auto* it = new QTreeWidgetItem(camera3DSection);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
+        cont->attach(camera3DSection);
 
         // Initially hide camera section (shown only in 3D mode)
         camera3DSection->setHidden(true);
@@ -644,7 +708,7 @@ void PlottingManager::buildSettingsTree() {
             spinRoll->blockSignals(false); spinPitch->blockSignals(false); spinYaw->blockSignals(false); spinDist->blockSignals(false);
         });
 
-        connect(btnReset, &QToolButton::clicked, this, [this]{ui->plotCanvas->resetCamera();});
+        connect(btnReset, &QToolButton::clicked, this, [this, target]{ target->setCurrentIndex(0); ui->plotCanvas->resetCamera(); });
 
         // Connect to mode changes
         connect(ui->cmbPlotMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index){
@@ -658,7 +722,7 @@ void PlottingManager::buildSettingsTree() {
     // Coordinate System section (3D only) - small tab with a checkbox to toggle corner axes
     coordinateSection = addSection("Coordinate System");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
@@ -679,12 +743,7 @@ void PlottingManager::buildSettingsTree() {
         if (ui && ui->plotCanvas) chkProportionalAxes->setChecked(ui->plotCanvas->proportionalAxes());
         v->addWidget(chkProportionalAxes);
 
-        auto* it = new QTreeWidgetItem(coordinateSection);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
+        cont->attach(coordinateSection);
 
         // Wiring
         connect(chkShowCornerAxes, &QCheckBox::toggled, this, [this](bool on){ if (ui && ui->plotCanvas) ui->plotCanvas->setShowCornerAxes(on); });
@@ -704,7 +763,7 @@ void PlottingManager::buildSettingsTree() {
     // Group Style section (3D only, visible when a 3D group is selected)
     groupStyleSection = addSection("Group Style");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
@@ -712,16 +771,14 @@ void PlottingManager::buildSettingsTree() {
         // Head subgroup
         auto* headBox = new QGroupBox("Head", cont);
         auto* headL = new QVBoxLayout(headBox);
-        headBox->setLayout(headL);
-        // Make Head box expand horizontally so controls fill available width like Tail
-        headBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        headBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         // head color swatch + pick button (row so label+control can be hidden together)
         headColorRow = new QWidget(headBox);
         {
             auto* row = headColorRow;
             auto* h = new QHBoxLayout(row); h->setContentsMargins(0,0,0,0);
             h->setSpacing(8);
-            auto* lbl = new QLabel("Head Color:", row); lbl->setMinimumWidth(120);
+            auto* lbl = new QLabel("Head Color:", row); lbl->setMinimumWidth(labelWidth);
             headColorDot = new QWidget(row); headColorDot->setFixedSize(16,16); headColorDot->setStyleSheet("border-radius:8px; border:1px solid palette(dark);");
             btnHeadPickColor = new QToolButton(row); btnHeadPickColor->setText("Pick…"); btnHeadPickColor->setToolTip("Pick head point color");
             h->addWidget(lbl); h->addWidget(headColorDot); h->addWidget(btnHeadPickColor); h->addStretch(1);
@@ -730,15 +787,14 @@ void PlottingManager::buildSettingsTree() {
         cmbHeadPointStyle = new QComboBox(headBox);
         cmbHeadPointStyle->addItems({"None","Circle","Cross","Square","Diamond","Axes"});
         spinHeadPointSize = new QSpinBox(headBox); spinHeadPointSize->setRange(1, 40); spinHeadPointSize->setValue(6);
-        headPointStyleRow = makeRow(headBox, "Point Style:", cmbHeadPointStyle);
         headPointSizeRow = makeRow(headBox, "Point Size:", spinHeadPointSize);
-        headL->addWidget(headPointStyleRow);
+        headL->addWidget(makeRow(headBox, "Point Style:", cmbHeadPointStyle));
         headL->addWidget(headPointSizeRow);
 
         // Tail subgroup
         auto* tailBox = new QGroupBox("Tail", cont);
         auto* tailL = new QVBoxLayout(tailBox);
-        tailBox->setLayout(tailL);
+        tailBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         chkTailEnable = new QCheckBox("Enable Time History", tailBox);
         chkTailEnable->setChecked(true);
         editTailTimeSpan = new QDoubleSpinBox(tailBox);
@@ -752,7 +808,7 @@ void PlottingManager::buildSettingsTree() {
         {
             auto* r = tailPointColorRow;
             auto* h = new QHBoxLayout(r); h->setContentsMargins(0,0,0,0); h->setSpacing(8);
-            auto* lbl = new QLabel("Tail Point Color:", r); lbl->setMinimumWidth(120);
+            auto* lbl = new QLabel("Tail Point Color:", r); lbl->setMinimumWidth(labelWidth);
             tailColorDot = new QWidget(r); tailColorDot->setFixedSize(16,16); tailColorDot->setStyleSheet("border-radius:8px; border:1px solid palette(dark);");
             btnTailPickColor = new QToolButton(r); btnTailPickColor->setText("Pick…"); btnTailPickColor->setToolTip("Pick tail point color");
             h->addWidget(lbl); h->addWidget(tailColorDot); h->addWidget(btnTailPickColor); h->addStretch(1);
@@ -767,7 +823,7 @@ void PlottingManager::buildSettingsTree() {
         {
             auto* r = tailLineColorRow;
             auto* h = new QHBoxLayout(r); h->setContentsMargins(0,0,0,0); h->setSpacing(8);
-            auto* lbl = new QLabel("Tail Line Color:", r); lbl->setMinimumWidth(120);
+            auto* lbl = new QLabel("Tail Line Color:", r); lbl->setMinimumWidth(labelWidth);
             tailLineColorDot = new QWidget(r); tailLineColorDot->setFixedSize(16,16); tailLineColorDot->setStyleSheet("border-radius:8px; border:1px solid palette(dark);");
             btnTailLinePickColor = new QToolButton(r); btnTailLinePickColor->setText("Pick…"); btnTailLinePickColor->setToolTip("Pick tail line color");
             h->addWidget(lbl); h->addWidget(tailLineColorDot); h->addWidget(btnTailLinePickColor); h->addStretch(1);
@@ -786,7 +842,6 @@ void PlottingManager::buildSettingsTree() {
         // Create persistent rows so label+control can be hidden together
         tailTimeSpanRow = makeRow(tailBox, "Time Span:", editTailTimeSpan);
         tailL->addWidget(tailTimeSpanRow);
-            // tailPlotTypeGroup removed; point/line styles are independent
             // Insert Tail Point Color row immediately before point style
         tailL->addWidget(tailPointColorRow);
         tailPointStyleRow = makeRow(tailBox, "Point Style:", cmbTailPointStyle);
@@ -805,20 +860,7 @@ void PlottingManager::buildSettingsTree() {
         v->addWidget(headBox);
         v->addWidget(tailBox);
 
-        // Keep a handle to the tree item and content widget so we can update the
-        // size hint when child rows are hidden/shown (allow the section to shrink).
-        auto* it = new QTreeWidgetItem(groupStyleSection);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        // Allow the content to shrink vertically when children are hidden
-        // but keep horizontal expansion so controls use full width as before.
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-        tailBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
-        // store references for later updates
-        groupStyleItem = it;
-        groupStyleContent = cont;
+        cont->attach(groupStyleSection);
 
         // Initially hidden (only show in 3D mode when a group is selected)
         groupStyleSection->setHidden(true);
@@ -834,27 +876,7 @@ void PlottingManager::buildSettingsTree() {
                 groups3D_[selectedGroupIndex_].tailEnabled = on;
                 ui->plotCanvas->setGroups3D(groups3D_);
             }
-            if (tailTimeSpanRow) tailTimeSpanRow->setVisible(on);
-            if (tailPointColorRow) tailPointColorRow->setVisible(on);
-            if (tailPointStyleRow) tailPointStyleRow->setVisible(on);
-            if (tailPointSizeRow) tailPointSizeRow->setVisible(on);
-            if (tailLineColorRow) tailLineColorRow->setVisible(on);
-            if (tailLineStyleRow) tailLineStyleRow->setVisible(on);
-            if (tailLineWidthRow) tailLineWidthRow->setVisible(on);
-            // Dash/gap rows visible only when line style is dashed and tail enabled
-            bool isDashed = (cmbTailLineStyle && (cmbTailLineStyle->currentText() == "Dash" || cmbTailLineStyle->currentText() == "Double Dash" || cmbTailLineStyle->currentText() == "Dash-Dot" || cmbTailLineStyle->currentText() == "Dash-Dot-Dot"));
-            if (tailDashLengthRow) tailDashLengthRow->setVisible(on && isDashed);
-            if (tailGapLengthRow) tailGapLengthRow->setVisible(on && isDashed);
-            // Update the stored content widget size hint so the tree shrinks
-            if (groupStyleContent && groupStyleItem) {
-                groupStyleContent->adjustSize();
-                groupStyleItem->setSizeHint(0, groupStyleContent->sizeHint());
-                if (ui && ui->treeSettings) {
-                    ui->treeSettings->doItemsLayout();
-                    ui->treeSettings->updateGeometry();
-                    ui->treeSettings->viewport()->update();
-                }
-            }
+            updateGroupStyleRows();
         });
 
         // Other tail control wiring: when changed, update groups3D_ and notify canvas
@@ -862,17 +884,10 @@ void PlottingManager::buildSettingsTree() {
         connect(editTailTimeSpan, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){ if (selectedGroupIndex_>=0 && selectedGroupIndex_ < groups3D_.size()) { groups3D_[selectedGroupIndex_].tailTimeSpanSec = val; ui->plotCanvas->setGroups3D(groups3D_); } });
         connect(cmbTailPointStyle, &QComboBox::currentTextChanged, this, [this](const QString&){ if (selectedGroupIndex_>=0 && selectedGroupIndex_ < groups3D_.size()) { groups3D_[selectedGroupIndex_].tailPointStyle = cmbTailPointStyle->currentText(); ui->plotCanvas->setGroups3D(groups3D_); } });
         connect(spinTailPointSize, qOverload<int>(&QSpinBox::valueChanged), this, [this](int){ if (selectedGroupIndex_>=0 && selectedGroupIndex_ < groups3D_.size()) { groups3D_[selectedGroupIndex_].tailPointSize = spinTailPointSize->value(); ui->plotCanvas->setGroups3D(groups3D_); } });
-        // Tail plot type wiring
+        connect(cmbTailPointStyle, &QComboBox::currentTextChanged, this, &PlottingManager::updateGroupStyleRows);
         connect(cmbTailLineStyle, &QComboBox::currentTextChanged, this, [this](const QString&){
             if (selectedGroupIndex_>=0 && selectedGroupIndex_ < groups3D_.size()) { groups3D_[selectedGroupIndex_].tailLineStyle = cmbTailLineStyle->currentText(); ui->plotCanvas->setGroups3D(groups3D_); }
-            bool isDashed = (cmbTailLineStyle && (cmbTailLineStyle->currentText() == "Dash" || cmbTailLineStyle->currentText() == "Double Dash" || cmbTailLineStyle->currentText() == "Dash-Dot" || cmbTailLineStyle->currentText() == "Dash-Dot-Dot"));
-            if (tailDashLengthRow) tailDashLengthRow->setVisible(isDashed && (chkTailEnable && chkTailEnable->isChecked()));
-            if (tailGapLengthRow) tailGapLengthRow->setVisible(isDashed && (chkTailEnable && chkTailEnable->isChecked()));
-            // After changing visibility, update stored size hint so the tree row resizes immediately
-            if (groupStyleContent && groupStyleItem) {
-                groupStyleContent->adjustSize();
-                groupStyleItem->setSizeHint(0, groupStyleContent->sizeHint());
-            }
+            updateGroupStyleRows();
         });
         connect(spinTailLineWidth, qOverload<int>(&QSpinBox::valueChanged), this, [this](int){ if (selectedGroupIndex_>=0 && selectedGroupIndex_ < groups3D_.size()) { groups3D_[selectedGroupIndex_].tailLineWidth = spinTailLineWidth->value(); ui->plotCanvas->setGroups3D(groups3D_); } });
         connect(spinTailDashLength, qOverload<int>(&QSpinBox::valueChanged), this, [this](int v){ if (selectedGroupIndex_>=0 && selectedGroupIndex_ < groups3D_.size()) { groups3D_[selectedGroupIndex_].tailDashLength = v; ui->plotCanvas->setGroups3D(groups3D_); } });
@@ -885,58 +900,19 @@ void PlottingManager::buildSettingsTree() {
                 groups3D_[selectedGroupIndex_].headPointStyle = style; 
                 ui->plotCanvas->setGroups3D(groups3D_);
             }
-            // When Axes glyph is selected, head color and size are not applicable; hide those rows.
-            // Keep the Point Style row visible so the user can switch styles.
-            bool isAxes = (style == "Axes");
-            // Helper: hide/show a full row and zero its height when hidden so layouts reclaim space.
-            auto setRowVisible = [](QWidget* row, bool on){
-                if (!row) return;
-                row->setVisible(on);
-                if (!on) {
-                    row->setMaximumHeight(0);
-                    row->setMinimumHeight(0);
-                } else {
-                    row->setMaximumHeight(QWIDGETSIZE_MAX);
-                    row->setMinimumHeight(0);
-                }
-            };
-
-            if (headColorRow) setRowVisible(headColorRow, !isAxes);
-            else { if (headColorDot) headColorDot->setVisible(!isAxes); if (btnHeadPickColor) btnHeadPickColor->setVisible(!isAxes); }
-            // Always keep the Point Style row visible so the selector is reachable
-            if (headPointStyleRow) setRowVisible(headPointStyleRow, true);
-            else if (cmbHeadPointStyle) cmbHeadPointStyle->setVisible(true);
-            if (headPointSizeRow) setRowVisible(headPointSizeRow, !isAxes);
-            else if (spinHeadPointSize) spinHeadPointSize->setVisible(!isAxes);
-
-            // Update group style content size hint so the settings tree resizes immediately
-            if (groupStyleContent && groupStyleItem) {
-                groupStyleContent->adjustSize();
-                groupStyleItem->setSizeHint(0, groupStyleContent->sizeHint());
-                if (ui && ui->treeSettings) {
-                    ui->treeSettings->doItemsLayout();
-                    ui->treeSettings->updateGeometry();
-                    ui->treeSettings->viewport()->update();
-                }
-            }
+            updateGroupStyleRows();
         });
         connect(spinHeadPointSize, qOverload<int>(&QSpinBox::valueChanged), this, [this](int){ if (selectedGroupIndex_>=0 && selectedGroupIndex_ < groups3D_.size()) { groups3D_[selectedGroupIndex_].headPointSize = spinHeadPointSize->value(); ui->plotCanvas->setGroups3D(groups3D_); } });
     }
-
-    // Ensure Group Style is hidden when switching out of 3D mode
-    connect(ui->cmbPlotMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index){
-        bool is3D = (index == 1);
-    if (groupStyleSection) groupStyleSection->setHidden(!is3D || selectedGroupIndex_ < 0);
-    });
 
     // X-Axis section
     QTreeWidgetItem* xsec = addSection("X-Axis");
     {
         // Build two separate container widgets: one for 2D (time controls) and one for 3D (manual X controls).
         // 2D widget
-        auto* cont2D = new QWidget(tree);
+        auto* cont2D = new SettingsPanel(tree, relayout);
         auto* v2D = new QVBoxLayout(cont2D);
-        v2D->setContentsMargins(0,0,0,0); v2D->setSpacing(6);
+        v2D->setContentsMargins(4,4,4,4); v2D->setSpacing(6);
         // X label for 2D (keeps synced with 3D label)
         auto* txtXUnits2D = new QLineEdit(cont2D);
         txtXUnits2D->setPlaceholderText("e.g. Position [m]");
@@ -955,9 +931,9 @@ void PlottingManager::buildSettingsTree() {
             v2D->addWidget(makeRow(cont2D, "Time Units:", cmbTimeUnits));
 
         // 3D/manual X widget
-        auto* cont3D = new QWidget(tree);
+        auto* cont3D = new SettingsPanel(tree, relayout);
         auto* v3D = new QVBoxLayout(cont3D);
-        v3D->setContentsMargins(0,0,0,0); v3D->setSpacing(6);
+        v3D->setContentsMargins(4,4,4,4); v3D->setSpacing(6);
         cmbXType = new QComboBox(cont3D);
         // X label for 3D (keeps synced with 2D label)
         auto* txtXUnits3D = new QLineEdit(cont3D);
@@ -1011,19 +987,8 @@ void PlottingManager::buildSettingsTree() {
         v3D->addWidget(chkSciX);
 
         // Create two tree items and insert both; we'll show/hide per-mode
-        xAxis2DItem = new QTreeWidgetItem(xsec);
-        xAxis2DItem->setFirstColumnSpanned(true);
-        tree->setItemWidget(xAxis2DItem, 0, cont2D);
-
-        xAxis3DItem = new QTreeWidgetItem(xsec);
-        xAxis3DItem->setFirstColumnSpanned(true);
-        tree->setItemWidget(xAxis3DItem, 0, cont3D);
-
-        cont2D->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont3D->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont2D->adjustSize(); cont3D->adjustSize();
-        xAxis2DItem->setSizeHint(0, cont2D->sizeHint());
-        xAxis3DItem->setSizeHint(0, cont3D->sizeHint());
+        xAxis2DItem = cont2D->attach(xsec);
+        xAxis3DItem = cont3D->attach(xsec);
 
         // Initially show only 2D
         xAxis2DItem->setHidden(false);
@@ -1038,8 +1003,8 @@ void PlottingManager::buildSettingsTree() {
         connect(chkShowXTicks, &QCheckBox::toggled, this, [this](bool on){ ui->plotCanvas->setShowXTicks(on); });
         connect(chkSciX, &QCheckBox::toggled, this, [this](bool on){
             ui->plotCanvas->setScientificTicksX(on);
-            if (auto* s1 = dynamic_cast<SciDoubleSpinBox*>(doubleXMin)) s1->setScientific(on);
-            if (auto* s2 = dynamic_cast<SciDoubleSpinBox*>(doubleXMax)) s2->setScientific(on);
+            doubleXMin->setScientific(on);
+            doubleXMax->setScientific(on);
             ui->plotCanvas->requestRepaint();
         });
 
@@ -1085,18 +1050,10 @@ void PlottingManager::buildSettingsTree() {
     // Y-Axis section
     QTreeWidgetItem* ysec = addSection("Y-Axis");
     {
-        auto* cont = new QWidget(tree);
-        auto* v = new QVBoxLayout(cont);
-        v->setContentsMargins(4,4,4,4);
-        v->setSpacing(6);
-
-        // The Y label control is intentionally created in the shared extras container below
-        // so it doesn't float if the temporary `cont` goes unused during the refactor.
-
         // Build two separate containers for 2D and 3D Y settings so we can swap them cleanly
-        auto* cont2D = new QWidget(tree);
+        auto* cont2D = new SettingsPanel(tree, relayout);
         auto* v2D = new QVBoxLayout(cont2D);
-        v2D->setContentsMargins(0,0,0,0);
+        v2D->setContentsMargins(4,4,4,4);
         v2D->setSpacing(6);
         // 2D controls
         cmbYType2D = new QComboBox(cont2D);
@@ -1130,9 +1087,9 @@ void PlottingManager::buildSettingsTree() {
         v2D->addWidget(makeRow(cont2D, "Y Min:", doubleYMin2D));
 
         // 3D controls
-        auto* cont3D = new QWidget(tree);
+        auto* cont3D = new SettingsPanel(tree, relayout);
         auto* v3D = new QVBoxLayout(cont3D);
-        v3D->setContentsMargins(0,0,0,0);
+        v3D->setContentsMargins(4,4,4,4);
         v3D->setSpacing(6);
         // Y label for 3D
         txtYUnits = new QLineEdit(cont3D);
@@ -1183,26 +1140,15 @@ void PlottingManager::buildSettingsTree() {
         v3D->addWidget(chkSciY);
 
         // Insert items into the tree: two mode-specific items (no more shared extras)
-        yAxis2DItem = new QTreeWidgetItem(ysec);
-        yAxis2DItem->setFirstColumnSpanned(true);
-        tree->setItemWidget(yAxis2DItem, 0, cont2D);
-
-        yAxis3DItem = new QTreeWidgetItem(ysec);
-        yAxis3DItem->setFirstColumnSpanned(true);
-        tree->setItemWidget(yAxis3DItem, 0, cont3D);
-
-        cont2D->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont3D->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont2D->adjustSize(); cont3D->adjustSize();
-        yAxis2DItem->setSizeHint(0, cont2D->sizeHint());
-        yAxis3DItem->setSizeHint(0, cont3D->sizeHint());
+        yAxis2DItem = cont2D->attach(ysec);
+        yAxis3DItem = cont3D->attach(ysec);
 
         // Initially show 2D controls only
         yAxis2DItem->setHidden(false);
         yAxis3DItem->setHidden(true);
 
         // Initialize disabled/read-only state for current mode
-        updateYAxisControlsVisibility();
+        updateYAxisEditability();
 
         // Re-wire the existing connects to the new widgets (2D/3D handlers)
         // 2D wiring
@@ -1259,16 +1205,19 @@ void PlottingManager::buildSettingsTree() {
         // Wiring for shared Y extras
         connect(spinYTicks, qOverload<int>(&QSpinBox::valueChanged), this, [this](int){ int ny = spinYTicks->value(); if (ny <= 0) ny = -1; ui->plotCanvas->setTickCounts((spinXTicks ? (spinXTicks->value()<=0 ? -1 : spinXTicks->value()) : -1), ny); });
         connect(chkShowYTicks, &QCheckBox::toggled, this, [this](bool on){ ui->plotCanvas->setShowYTicks(on); });
-        connect(chkSciY, &QCheckBox::toggled, this, [this](bool on){ ui->plotCanvas->setScientificTicksY(on);
-            if (ui->cmbPlotMode->currentIndex() == 0) { if (auto* s1 = dynamic_cast<SciDoubleSpinBox*>(doubleYMin2D)) s1->setScientific(on); if (auto* s2 = dynamic_cast<SciDoubleSpinBox*>(doubleYMax2D)) s2->setScientific(on); }
-            else { if (auto* s1 = dynamic_cast<SciDoubleSpinBox*>(doubleYMin3D)) s1->setScientific(on); if (auto* s2 = dynamic_cast<SciDoubleSpinBox*>(doubleYMax3D)) s2->setScientific(on); }
-            ui->plotCanvas->requestRepaint(); });
+        connect(chkSciY, &QCheckBox::toggled, this, [this](bool on) {
+            ui->plotCanvas->setScientificTicksY(on);
+            const bool is2D = ui->cmbPlotMode->currentIndex() == 0;
+            (is2D ? doubleYMin2D : doubleYMin3D)->setScientific(on);
+            (is2D ? doubleYMax2D : doubleYMax3D)->setScientific(on);
+            ui->plotCanvas->requestRepaint();
+        });
     }
 
     // Z-Axis section (shown only in 3D mode)
     zAxisSection = addSection("Z-Axis");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
@@ -1319,12 +1268,7 @@ void PlottingManager::buildSettingsTree() {
         v->addWidget(makeRow(cont, "Z ticks (0=auto):", spinZTicks));
         v->addWidget(chkShowZTicks);
         v->addWidget(chkSciZ);
-        auto* it = new QTreeWidgetItem(zAxisSection);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
+        cont->attach(zAxisSection);
         // Initially hide Z-axis section (shown only in 3D mode)
         zAxisSection->setHidden(true);
         // Initialize disabled/read-only state while any Auto is checked
@@ -1365,8 +1309,8 @@ void PlottingManager::buildSettingsTree() {
         connect(chkShowZTicks, &QCheckBox::toggled, this, [this](bool on){ ui->plotCanvas->setShowZTicks(on); });
         connect(chkSciZ, &QCheckBox::toggled, this, [this](bool on){
             ui->plotCanvas->setScientificTicksZ(on);
-            if (auto* s1 = dynamic_cast<SciDoubleSpinBox*>(doubleZMin)) s1->setScientific(on);
-            if (auto* s2 = dynamic_cast<SciDoubleSpinBox*>(doubleZMax)) s2->setScientific(on);
+            doubleZMin->setScientific(on);
+            doubleZMax->setScientific(on);
             ui->plotCanvas->requestRepaint();
         });
     }
@@ -1374,18 +1318,16 @@ void PlottingManager::buildSettingsTree() {
     // Signal Style section
     signalStyleSection = addSection("Signal Style");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
 
         // Plot type selector
-        auto* plotTypeGroup = new QGroupBox("Plot Type", cont);
-        auto* plotTypeLayout = new QHBoxLayout(plotTypeGroup);
         cmbPlotType = new QComboBox(cont);
         cmbPlotType->addItems({"Line Plot", "Scatter Plot"});
         cmbPlotType->setToolTip("Choose between line plot (connected points) or scatter plot (individual points).");
-        plotTypeLayout->addWidget(cmbPlotType);
+        v->addWidget(makeRow(cont, "Plot Type:", cmbPlotType));
 
         // Line plot settings
         auto* lineGroup = new QGroupBox("Line Settings", cont);
@@ -1439,12 +1381,13 @@ void PlottingManager::buildSettingsTree() {
             btnPickColor->setText("Color…");
             btnPickColor->setToolTip("Pick color for selected signals.");
             h->addWidget(btnPickColor);
+            h->addStretch();
             v->addWidget(makeRow(cont, "Color:", row));
             // Color picking logic
             connect(btnPickColor, &QToolButton::clicked, this, [this]{
                 QColor initial = Qt::white;
                 QVector<QString> sel;
-                if (auto* tree = ui->scrollBottomContents->findChild<QTreeWidget*>("treeSignals")) {
+                if (auto* tree = signalTree_) {
                     if (!tree->selectedItems().isEmpty()) {
                         const QString id = tree->selectedItems().first()->data(0, Qt::UserRole).toString();
                         initial = ui->plotCanvas->signalColor(id);
@@ -1461,7 +1404,6 @@ void PlottingManager::buildSettingsTree() {
         }
 
         // Add groups to main layout
-        v->addWidget(plotTypeGroup);
         v->addWidget(lineGroup);
         v->addWidget(scatterGroup);
 
@@ -1469,13 +1411,13 @@ void PlottingManager::buildSettingsTree() {
         scatterGroup->setVisible(false);
 
         // Connect plot type changes
-        connect(cmbPlotType, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [lineGroup, scatterGroup, cont, this](int index){
+        connect(cmbPlotType, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [lineGroup, scatterGroup, this](int index){
             bool isLinePlot = (index == 0);
             lineGroup->setVisible(isLinePlot);
             scatterGroup->setVisible(!isLinePlot);
             
             // Update controls to reflect selected signals' settings in the new mode
-            auto* tree = ui->scrollBottomContents->findChild<QTreeWidget*>("treeSignals");
+            auto* tree = signalTree_;
             if (tree && !tree->selectedItems().isEmpty()) {
                 auto* it = tree->selectedItems().first();
                 const QString id = it->data(0, Qt::UserRole).toString();
@@ -1510,55 +1452,17 @@ void PlottingManager::buildSettingsTree() {
             
             // Apply the current UI settings to selected signals
             onStyleChanged();
-
-            // Resize the containing tree item so the settings tree expands/contracts to fit
-            cont->adjustSize();
-            if (signalStyleItem) {
-                signalStyleItem->setSizeHint(0, cont->sizeHint());
-                if (ui && ui->treeSettings) {
-                    ui->treeSettings->doItemsLayout();
-                    ui->treeSettings->updateGeometry();
-                    ui->treeSettings->viewport()->update();
-                }
-            }
         });
 
-        // Connect line style changes to show/hide dash controls
-        connect(cmbLineStyle, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, cont](int index){
-            bool isSolid = (cmbLineStyle->currentText() == "Solid");
-            if (dashLengthRow) dashLengthRow->setVisible(!isSolid);
-            if (gapLengthRow) gapLengthRow->setVisible(!isSolid);
-            updateSignalStyleSize();
-            // Ensure the tree item updates its size to accommodate dash control visibility
-            cont->adjustSize();
-            if (signalStyleItem) {
-                signalStyleItem->setSizeHint(0, cont->sizeHint());
-                if (ui && ui->treeSettings) {
-                    ui->treeSettings->doItemsLayout();
-                    ui->treeSettings->updateGeometry();
-                    ui->treeSettings->viewport()->update();
-                }
-            }
-        });
-
-        // Initially hide dash controls since "Solid" is the default
-        if (dashLengthRow) dashLengthRow->setVisible(false);
-        if (gapLengthRow) gapLengthRow->setVisible(false);
-        updateSignalStyleSize();
-
-        auto* it = new QTreeWidgetItem(signalStyleSection);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        signalStyleItem = it;
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
+        connect(cmbLineStyle, &QComboBox::currentIndexChanged, this, &PlottingManager::updateSignalStyleRows);
+        updateSignalStyleRows();
+        cont->attach(signalStyleSection);
     }
 
     // Signal Math section (between Signal Style and Plot Appearance)
     signalMathSection = addSection("Signal Math");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
@@ -1576,12 +1480,7 @@ void PlottingManager::buildSettingsTree() {
         v->addWidget(makeRow(cont, "Offset (b):", editOffset));
         v->addWidget(chkInvert);
         v->addWidget(chkLegendEq);
-        auto* it = new QTreeWidgetItem(signalMathSection);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
+        cont->attach(signalMathSection);
         // Disabled initially until a signal is selected
         auto setEnabledBySel = [this, editGain, editOffset, chkInvert, chkLegendEq](bool en){
             editGain->setEnabled(en); editOffset->setEnabled(en); chkInvert->setEnabled(en); chkLegendEq->setEnabled(en);
@@ -1622,7 +1521,7 @@ void PlottingManager::buildSettingsTree() {
             // Reflect selection into controls and wire changes back to canvas
             auto applyToSelected = [this, editGain, editOffset, chkInvert, chkLegendEq, evalExpr]{
             QVector<QString> sel;
-            if (auto* tree = ui->scrollBottomContents->findChild<QTreeWidget*>("treeSignals")) {
+            if (auto* tree = signalTree_) {
                 for (auto* it : tree->selectedItems()) sel.push_back(it->data(0, Qt::UserRole).toString());
             }
             if (sel.isEmpty()) return;
@@ -1648,7 +1547,7 @@ void PlottingManager::buildSettingsTree() {
     // Legend/Grid/Background section
     QTreeWidgetItem* vissec = addSection("Plot Appearance");
     {
-        auto* cont = new QWidget(tree);
+        auto* cont = new SettingsPanel(tree, relayout);
         auto* v = new QVBoxLayout(cont);
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
@@ -1672,16 +1571,12 @@ void PlottingManager::buildSettingsTree() {
             h->setSpacing(6);
             h->addWidget(bgColorDot);
             h->addWidget(btnBg);
+            h->addStretch();
         }
         v->addWidget(chkLegend);
         v->addWidget(chkGrid);
         v->addWidget(makeRow(cont, "Canvas:", bgRow));
-        auto* it = new QTreeWidgetItem(vissec);
-        it->setFirstColumnSpanned(true);
-        tree->setItemWidget(it, 0, cont);
-        cont->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        cont->adjustSize();
-        it->setSizeHint(0, cont->sizeHint());
+        cont->attach(vissec);
 
         connect(chkLegend, &QCheckBox::toggled, ui->plotCanvas, &PlotCanvas::setShowLegend);
         // Also use the same checkbox to control visibility of 3D group name labels
@@ -1730,7 +1625,7 @@ void PlottingManager::buildSettingsTree() {
     });
 
     // Initialize control enabled/read-only states after building the full settings UI
-    updateYAxisControlsVisibility();
+    updateYAxisEditability();
     // Initialize X/Z axis min/max enabled state too
     onXAxisChanged();
     onZAxisChanged();
@@ -1752,25 +1647,11 @@ void PlottingManager::connectTreeSignals() {
     
     connectTree(ui->treeSettings);
     connectTree(ui->tree3DGroups);
-    if (auto* t = ui->scrollBottomContents->findChild<QTreeWidget*>("treeSignals")) connectTree(t);
+    connectTree(signalTree_);
 }
 
-void PlottingManager::updateYAxisControlsVisibility() {
+void PlottingManager::updateYAxisEditability() {
     bool is2D = (ui->cmbPlotMode->currentIndex() == 0);
-    
-    // Show/hide 2D controls
-    if (cmbYType2D) cmbYType2D->setVisible(is2D);
-    if (checkYAutoExpand2D) checkYAutoExpand2D->setVisible(is2D);
-    if (checkYAutoShrink2D) checkYAutoShrink2D->setVisible(is2D);
-    if (doubleYMin2D) doubleYMin2D->setVisible(is2D);
-    if (doubleYMax2D) doubleYMax2D->setVisible(is2D);
-    
-    // Show/hide 3D controls
-    if (cmbYType3D) cmbYType3D->setVisible(!is2D);
-    if (checkYAutoExpand3D) checkYAutoExpand3D->setVisible(!is2D);
-    if (checkYAutoShrink3D) checkYAutoShrink3D->setVisible(!is2D);
-    if (doubleYMin3D) doubleYMin3D->setVisible(!is2D);
-    if (doubleYMax3D) doubleYMax3D->setVisible(!is2D);
     
     // Update enabled/read-only state for current mode's controls
     if (is2D) {
@@ -1797,8 +1678,7 @@ void PlottingManager::updateYAxisControlsVisibility() {
 }
 
 void PlottingManager::onPlotModeChanged(int index) {
-    // Update Y-axis controls visibility
-    updateYAxisControlsVisibility();
+    updateYAxisEditability();
     
     // Update Z-axis section visibility
     if (zAxisSection) {
@@ -1838,16 +1718,14 @@ void PlottingManager::onPlotModeChanged(int index) {
     if (yAxis2DItem) yAxis2DItem->setHidden(!is2D);
     if (yAxis3DItem) yAxis3DItem->setHidden(is2D);
 
-    // Also keep individual widgets in sync (backwards compatibility)
-    if (doubleTimeSpan) doubleTimeSpan->setVisible(is2D);
-    if (cmbTimeUnits) cmbTimeUnits->setVisible(is2D);
-    if (cmbXType) cmbXType->setVisible(!is2D);
-    if (checkXAutoExpand) checkXAutoExpand->setVisible(!is2D);
-    if (checkXAutoShrink) checkXAutoShrink->setVisible(!is2D);
-    if (doubleXMin) doubleXMin->setVisible(!is2D);
-    if (doubleXMax) doubleXMax->setVisible(!is2D);
-
     if (is2D) apply2DAxisSettings(); else apply3DAxisSettings();
+
+    ui->groupsHeader->setVisible(!is2D);
+    ui->tree3DGroups->setVisible(!is2D);
+    ui->lblSignals->setVisible(is2D);
+    signalTree_->setVisible(is2D);
+    if (groupStyleSection) groupStyleSection->setHidden(is2D || selectedGroupIndex_ < 0);
+    if (signalMathSection) signalMathSection->setHidden(!is2D || signalTree_->selectedItems().isEmpty());
 
     // Propagate mode to the canvas so it switches rendering paths
     if (ui && ui->plotCanvas) ui->plotCanvas->setPlotMode(is2D ? PlotCanvas::Mode2D : PlotCanvas::Mode3D);
@@ -1862,7 +1740,7 @@ void PlottingManager::onPlotModeChanged(int index) {
     }
 
     // Hide or show Signal Style section depending on mode (Signal Style is 2D-only)
-    if (signalStyleSection) signalStyleSection->setHidden(!is2D);
+    if (signalStyleSection) signalStyleSection->setHidden(!is2D || signalTree_->selectedItems().isEmpty());
 
     // Sync global canvas settings (pause, max-rate, data-driven repaint) so the canvas starts in
     // the correct state immediately after switching modes.
@@ -1918,155 +1796,33 @@ void PlottingManager::apply3DAxisSettings() {
 }
 
 void PlottingManager::refreshSignalList() {
-    // Replace bottom list with a 3-column tree: Name | Show | Remove
-    auto* layout = ui->leftBottomLayout;
-    QWidget* container = ui->scrollBottomContents;
-    QTreeWidget* tree = container->findChild<QTreeWidget*>("treeSignals");
-    QVector<QString> prevChecked; // preserve checked IDs across refresh
-    QSet<QString> seen;
-    // On first build, seed signalOrder_ from registry list order
     const auto defsAll = registry_->listSignals();
-    auto refreshGroupLabels = [this] {
-        // Refresh every 3D binding through the same label resolver as the 2D list.
-        if (ui->tree3DGroups) {
-            for (int i = 0; i < ui->tree3DGroups->topLevelItemCount(); ++i) {
-                auto* group = ui->tree3DGroups->topLevelItem(i);
-                for (int j = 0; j < group->childCount(); ++j) {
-                    auto* binding = group->child(j);
-                    const QString id = binding->data(0, Qt::UserRole + 1).toString();
-                    binding->setText(0, binding->data(0, Qt::UserRole + 2).toString() + ": " + registry_->displayLabel(id));
-                    binding->setToolTip(0, id);
-                }
-            }
-        }
-    };
-    // Metadata updates must preserve selection, enabled state, order and widgets.
-    if (tree && tree->topLevelItemCount() == defsAll.size()) {
-        bool sameIds = true;
-        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
-            const QString id = tree->topLevelItem(i)->data(0, Qt::UserRole).toString();
-            if (std::none_of(defsAll.cbegin(), defsAll.cend(), [&](const auto& def) { return def.id == id; })) {
-                sameIds = false; break;
-            }
-        }
-        if (sameIds) {
-            for (int i = 0; i < tree->topLevelItemCount(); ++i) {
-                auto* row = tree->topLevelItem(i);
-                row->setText(0, registry_->displayLabel(row->data(0, Qt::UserRole).toString()));
-            }
-            refreshGroupLabels();
-            return;
-        }
-    }
-
-    if (signalOrder_.isEmpty()) {
-        for (const auto& d : defsAll) signalOrder_.push_back(d.id);
-    } else {
-        // Ensure any newly tagged signals are appended at the end preserving existing order
-        for (const auto& d : defsAll) if (!signalOrder_.contains(d.id)) signalOrder_.push_back(d.id);
-        // Remove any untagged ids from order
-        for (int i = signalOrder_.size()-1; i >= 0; --i) {
-            bool exists = false; for (const auto& d : defsAll) { if (d.id == signalOrder_[i]) { exists = true; break; } }
-            if (!exists) signalOrder_.remove(i);
-        }
-    }
-    if (!tree) {
-        // Remove old list if present
-        if (auto* oldList = container->findChild<QListWidget*>("listSignals")) {
-            oldList->deleteLater();
-        }
-    tree = new QTreeWidget(container);
+    if (!signalTree_) {
+        auto* tree = new SignalTree(ui->scrollBottomContents);
+        signalTree_ = tree;
         tree->setObjectName("treeSignals");
-        tree->setColumnCount(3);
-        QStringList headers; headers << "Name" << "En." << "Del.";
-        tree->setHeaderLabels(headers);
-    // Column sizing: first column stretches; En. and Del. are auto-sized then fixed
-    tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    // Initially compute sizes to contents
-    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    tree->header()->setStretchLastSection(false);
-    // After widget creation, lock those two columns to a fixed minimal width so users can't manually resize them
-    // We'll do this after the tree is populated below by calling resizeColumnToContents() and then fixing the width.
+        tree->setHeaderLabels({tr("Signal"), tr("En."), tr("Del.")});
+        tree->header()->setStretchLastSection(false);
+        tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+        tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        tree->setIndentation(14);
+        tree->setUniformRowHeights(true);
         tree->setSelectionMode(QAbstractItemView::SingleSelection);
         tree->setSelectionBehavior(QAbstractItemView::SelectRows);
-        tree->header()->setSectionsMovable(false);
-        // Match header style to Inspector; keep default selection highlight for rows
-        tree->setStyleSheet(
-            "QHeaderView::section { background: palette(alternate-base); }"
-        );
-        tree->setFocusPolicy(Qt::StrongFocus);
-        // Enable drag & drop reordering of rows
-        tree->setDragDropMode(QAbstractItemView::InternalMove);
-        tree->setDefaultDropAction(Qt::MoveAction);
-        tree->setDragEnabled(true);
-        tree->setDropIndicatorShown(true);
-        layout->addWidget(tree);
-        // Ensure the new tree takes remaining vertical space in the scroll bottom contents
-        if (auto* parentLayout = qobject_cast<QVBoxLayout*>(layout)) {
-            int idx = parentLayout->indexOf(tree);
-            if (idx >= 0) {
-                // set other rows to minimal stretch and this tree to expand
-                for (int i = 0; i < parentLayout->count(); ++i) parentLayout->setStretch(i, 0);
-                parentLayout->setStretch(idx, 1);
-            }
-        }
-        // Helper to recompute both the full order and the enabled (checked) order from the current UI
-        auto updateOrders = [this, tree]{
-            // Update full order from current row order
-            signalOrder_.clear();
-            signalOrder_.reserve(tree->topLevelItemCount());
-            for (int r = 0; r < tree->topLevelItemCount(); ++r)
-                signalOrder_.push_back(tree->topLevelItem(r)->data(0, Qt::UserRole).toString());
-            // Update enabled order (checked, in current order)
-            enabledOrdered_.clear();
-            for (int r = 0; r < tree->topLevelItemCount(); ++r) {
-                auto* row = tree->topLevelItem(r);
-                if (row->checkState(1) == Qt::Checked)
-                    enabledOrdered_.push_back(row->data(0, Qt::UserRole).toString());
-            }
-            ui->plotCanvas->setEnabledSignals(enabledOrdered_);
-        };
-
-        connect(tree, &QTreeWidget::itemChanged, this, [this, tree, updateOrders](QTreeWidgetItem* it, int col){
-            if (col != 1) return; // Show column
-            Q_UNUSED(it);
-            updateOrders();
+        tree->reordered = [this] { updateEnabledSignals(); };
+        ui->leftBottomLayout->addWidget(tree, 1);
+        connect(tree, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* row, int col) {
+            const auto id = row->data(0, Qt::UserRole).toString();
+            if (id.isEmpty()) return;
+            if (col == 1) updateEnabledSignals();
+            if (col == 2 && row->checkState(2) == Qt::Checked)
+                QTimer::singleShot(0, this, [this, id] { registry_->untagSignal(id); });
         });
-        // Capture reordering robustly across Qt implementations
-        auto* m = tree->model();
-        // Helper to (re)apply Remove checkbox widgets for all rows (avoids disappearing after drag-drop)
-        auto rebuildRemoveWidgets = [this, tree]{
-            // Build a map from id -> existing checked state for Show column (preserve it)
-            QHash<QString, bool> showChecked;
-            for (int r = 0; r < tree->topLevelItemCount(); ++r) {
-                auto* row = tree->topLevelItem(r);
-                const QString id = row->data(0, Qt::UserRole).toString();
-                showChecked[id] = (row->checkState(1) == Qt::Checked);
-            }
-            // Reapply checkbox widgets in column 2
-            for (int r = 0; r < tree->topLevelItemCount(); ++r) {
-                auto* row = tree->topLevelItem(r);
-                const QString id = row->data(0, Qt::UserRole).toString();
-                // If there's already a widget, skip creating a new one
-                if (tree->itemWidget(row, 2) == nullptr) {
-                    auto* chkRemove = new QCheckBox(tree);
-                    chkRemove->setToolTip("Remove this signal from registry");
-                    tree->setItemWidget(row, 2, chkRemove);
-                    connect(chkRemove, &QCheckBox::toggled, this, [this, id](bool on){ Q_UNUSED(on); registry_->untagSignal(id); });
-                }
-                // restore Show state (Qt sometimes drops it during model moves)
-                row->setCheckState(1, showChecked.value(id, false) ? Qt::Checked : Qt::Unchecked);
-            }
-        };
-        connect(m, &QAbstractItemModel::rowsMoved,    this, [updateOrders, rebuildRemoveWidgets](const QModelIndex&, int, int, const QModelIndex&, int){ updateOrders(); rebuildRemoveWidgets(); });
-        connect(m, &QAbstractItemModel::rowsInserted, this, [updateOrders, rebuildRemoveWidgets](const QModelIndex&, int, int){ updateOrders(); rebuildRemoveWidgets(); });
-        connect(m, &QAbstractItemModel::rowsRemoved,  this, [updateOrders, rebuildRemoveWidgets](const QModelIndex&, int, int){ updateOrders(); rebuildRemoveWidgets(); });
-        connect(m, &QAbstractItemModel::layoutChanged,this, [updateOrders, rebuildRemoveWidgets]{ updateOrders(); rebuildRemoveWidgets(); });
-        // Only the checkbox in column 1 should toggle Show; clicking other columns should select the row normally.
+        // Group rows are navigation only.
         connect(tree, &QTreeWidget::itemSelectionChanged, this, [this, tree]{
-            // Enable/disable style controls by selection
-            const bool hasSel = !tree->selectedItems().isEmpty();
+            const QScopedValueRollback guard(loadingStyle_, true);
+            const bool hasSel = ui->cmbPlotMode->currentIndex() == 0 && !tree->selectedItems().isEmpty();
             // Show/hide sections based on selection
             if (signalStyleSection) signalStyleSection->setHidden(!hasSel);
             if (signalMathSection) signalMathSection->setHidden(!hasSel);
@@ -2116,11 +1872,7 @@ void PlottingManager::refreshSignalList() {
                         if (spinGapLength) spinGapLength->setValue(pattern[1]);
                     }
                     
-                    // Update dash control visibility
-                    bool isSolid = (idx == 0);
-                    if (dashLengthRow) dashLengthRow->setVisible(!isSolid);
-                    if (gapLengthRow) gapLengthRow->setVisible(!isSolid);
-                    updateSignalStyleSize();
+                    updateSignalStyleRows();
                 }
                 
                 // Update color dot to match selected signal
@@ -2152,73 +1904,51 @@ void PlottingManager::refreshSignalList() {
         if (cmbLineStyle) cmbLineStyle->setEnabled(false);
         if (spinLineWidth) spinLineWidth->setEnabled(false);
         if (btnPickColor) btnPickColor->setEnabled(false);
-    } else {
-        // Preserve currently checked signals before clearing
-        for (int r = 0; r < tree->topLevelItemCount(); ++r) {
-            auto* row = tree->topLevelItem(r);
-            if (row->checkState(1) == Qt::Checked)
-                prevChecked.push_back(row->data(0, Qt::UserRole).toString());
-        }
-        tree->blockSignals(true);
-        tree->clear();
-        tree->blockSignals(false);
-        // Reapply after repopulating below
     }
 
-    tree->blockSignals(true);
-    // Build rows in stored order
-    for (const auto& id : signalOrder_) {
-        const auto it = std::find_if(defsAll.begin(), defsAll.end(), [&](const auto& d){ return d.id == id; });
-        if (it == defsAll.end()) continue;
-        const auto& d = *it;
-        auto* row = new QTreeWidgetItem(tree);
-        row->setText(0, registry_->displayLabel(d.id));
-        row->setToolTip(0, d.id);
-        row->setData(0, Qt::UserRole, d.id);
-        row->setFlags(row->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsSelectable | Qt::ItemIsEnabled);
-        // Keep previously checked items checked
-        row->setCheckState(1, prevChecked.contains(d.id) ? Qt::Checked : Qt::Unchecked);
-        // Add a remove checkbox widget in column 2
-        auto* chkRemove = new QCheckBox(tree);
-        chkRemove->setToolTip("Remove this signal from registry");
-        tree->setItemWidget(row, 2, chkRemove);
-        connect(chkRemove, &QCheckBox::toggled, this, [this, id=d.id](bool on){ Q_UNUSED(on); registry_->untagSignal(id); });
+    // Update in place so tagging or renaming another field preserves selection,
+    // collapsed branches, sibling order and the enabled fields.
+    QHash<QString, QTreeWidgetItem*> branches, leaves;
+    for (QTreeWidgetItemIterator it(signalTree_); *it; ++it) {
+        const auto key = (*it)->data(0, BranchKey).toString();
+        if (key.isEmpty()) leaves.insert((*it)->data(0, Qt::UserRole).toString(), *it);
+        else branches.insert(key, *it);
     }
-    tree->blockSignals(false);
-    // Initialize column widths for Show/Remove to minimal content width
-    tree->resizeColumnToContents(1);
-    tree->resizeColumnToContents(2);
-    // Lock En. and Del. columns to their minimal widths so users cannot manually resize them
-    int col1w = tree->columnWidth(1);
-    int col2w = tree->columnWidth(2);
-    tree->header()->setSectionResizeMode(1, QHeaderView::Fixed);
-    tree->header()->setSectionResizeMode(2, QHeaderView::Fixed);
-    tree->setColumnWidth(1, col1w);
-    tree->setColumnWidth(2, col2w);
-    // After population, recompute and push enabled IDs in current visual order
+    for (const auto& def : defsAll) {
+        const auto titles = signalPath(def);
+        auto* parent = signalParent(signalTree_->invisibleRootItem(), branches, def.id, titles);
+        auto* leaf = leaves.take(def.id);
+        if (!leaf) {
+            leaf = new QTreeWidgetItem(parent);
+            leaf->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            leaf->setCheckState(1, Qt::Unchecked);
+            leaf->setCheckState(2, Qt::Unchecked);
+            leaf->setToolTip(2, tr("Remove this signal from the registry"));
+            leaf->setData(0, Qt::UserRole, def.id);
+        }
+        leaf->setText(0, titles.last());
+        leaf->setToolTip(0, def.displayLabel() + "\n" + def.id);
+    }
+    for (auto* leaf : leaves) {
+        auto* parent = leaf->parent();
+        delete leaf;
+        while (parent && parent->childCount() == 0) {
+            auto* next = parent->parent();
+            delete parent;
+            parent = next;
+        }
+    }
+    updateEnabledSignals();
+    refreshGroupBindings(defsAll);
+}
+
+void PlottingManager::updateEnabledSignals() {
     enabledOrdered_.clear();
-    for (int r = 0; r < tree->topLevelItemCount(); ++r) {
-        auto* row = tree->topLevelItem(r);
-        if (row->checkState(1) == Qt::Checked)
-            enabledOrdered_.push_back(row->data(0, Qt::UserRole).toString());
+    for (QTreeWidgetItemIterator it(signalTree_); *it; ++it) {
+        if ((*it)->checkState(1) == Qt::Checked)
+            enabledOrdered_.append((*it)->data(0, Qt::UserRole).toString());
     }
     ui->plotCanvas->setEnabledSignals(enabledOrdered_);
-    refreshGroupLabels();
-}
-
-void PlottingManager::onSignalSelectionChanged() {
-    // Handled by tree selection changed lambda above
-}
-
-void PlottingManager::onEnabledToggled(QListWidgetItem* /*item*/) {
-    QVector<QString> ids;
-    if (!ui->listSignals) return;
-    for (int i = 0; i < ui->listSignals->count(); ++i) {
-        auto* it = ui->listSignals->item(i);
-        if (it->checkState() == Qt::Checked)
-            ids.push_back(it->data(Qt::UserRole).toString());
-    }
-    ui->plotCanvas->setEnabledSignals(ids);
 }
 
 void PlottingManager::onXAxisChanged() {
@@ -2367,9 +2097,10 @@ void PlottingManager::onZAxisChanged() {
 }
 
 void PlottingManager::onStyleChanged() {
+    if (loadingStyle_) return;
     // Apply style to selected signals (from tree)
     QVector<QString> sel;
-    if (auto* tree = ui->scrollBottomContents->findChild<QTreeWidget*>("treeSignals")) {
+    if (auto* tree = signalTree_) {
         for (auto* it : tree->selectedItems()) sel.push_back(it->data(0, Qt::UserRole).toString());
     }
     // If nothing is explicitly selected, apply to all currently enabled (visible) signals so controls always have an effect
@@ -2425,24 +2156,97 @@ void PlottingManager::onStyleChanged() {
     ui->plotCanvas->requestRepaint();
 }
 
-// Ensure UI helper kept from prior refactor: update visibility/state of dash/gap controls
-void PlottingManager::updateSignalStyleSize() {
-    if (!cmbLineStyle) return;
-    const bool isSolid = (cmbLineStyle->currentText() == "Solid");
-    if (dashLengthRow) dashLengthRow->setVisible(!isSolid);
-    if (gapLengthRow) gapLengthRow->setVisible(!isSolid);
-    if (spinDashLength) spinDashLength->setEnabled(!isSolid);
-    if (spinGapLength) spinGapLength->setEnabled(!isSolid);
-    // Ensure the settings tree recomputes size for this section
-    if (signalStyleItem) {
-        if (auto* cont = ui->treeSettings->itemWidget(signalStyleItem, 0)) {
-            cont->adjustSize();
-            signalStyleItem->setSizeHint(0, cont->sizeHint());
-            ui->treeSettings->doItemsLayout();
-            ui->treeSettings->updateGeometry();
-            ui->treeSettings->viewport()->update();
-        }
+void PlottingManager::updateSignalStyleRows()
+{
+    const bool dashed = cmbLineStyle->currentIndex() > 0;
+    dashLengthRow->setVisible(dashed);
+    gapLengthRow->setVisible(dashed);
+}
+
+void PlottingManager::updateGroupStyleRows()
+{
+    const auto head = cmbHeadPointStyle->currentText();
+    const bool marker = head != "Axes" && head != "None";
+    headColorRow->setVisible(marker);
+    headPointSizeRow->setVisible(marker);
+
+    const bool tail = chkTailEnable->isChecked();
+    const bool points = tail && cmbTailPointStyle->currentText() != "None";
+    const auto line = cmbTailLineStyle->currentText();
+    const bool lines = tail && line != "None";
+    tailTimeSpanRow->setVisible(tail);
+    tailPointStyleRow->setVisible(tail);
+    tailPointColorRow->setVisible(points);
+    tailPointSizeRow->setVisible(points);
+    tailLineStyleRow->setVisible(tail);
+    tailLineColorRow->setVisible(lines);
+    tailLineWidthRow->setVisible(lines);
+    tailDashLengthRow->setVisible(lines && line.contains("Dash"));
+    tailGapLengthRow->setVisible(lines && line.contains("Dash"));
+}
+
+void PlottingManager::refreshGroupBindings(const QVector<PlotSignalDef>& definitions) {
+    auto* tree = ui->tree3DGroups;
+    if (!tree->topLevelItemCount()) {
+        bindingLabels_.clear();
+        return;
     }
+    const QSignalBlocker blocker(tree);
+    QHash<QString, QString> tagged;
+    for (const auto& def : definitions) tagged.insert(def.id, def.label);
+
+    // Retain the last readable labels only while a group still references them.
+    QHash<QString, QString> labels;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        auto* root = tree->topLevelItem(i);
+        const auto& group = groups3D_.at(i);
+        QHash<QString, QTreeWidgetItem*> branches, fields;
+        for (QTreeWidgetItemIterator it(root); *it; ++it) {
+            auto* node = *it;
+            if (node == root) continue;
+            if (!node->parent()) break;
+            const auto key = node->data(0, BranchKey).toString();
+            if (!key.isEmpty()) branches.insert(key, node);
+            else fields.insert(node->data(0, Qt::UserRole + 2).toString(), node);
+        }
+
+        QStringList removed;
+        auto bind = [&](const QString& axis, const QString& id) {
+            if (id.isEmpty()) return;
+            const auto def = tagged.constFind(id);
+            const bool missing = def == tagged.cend();
+            const QString label = missing || def->isEmpty() ? bindingLabels_.value(id) : *def;
+            labels.insert(id, label);
+            const auto titles = signalPath({id, label});
+            auto* parent = signalParent(root, branches, id, titles, i);
+            auto* field = fields.value(axis);
+            if (!field) {
+                field = new QTreeWidgetItem(parent);
+                field->setData(0, Qt::UserRole, i);
+                field->setData(0, Qt::UserRole + 2, axis);
+                field->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+            }
+            if (missing) removed.append(axis);
+            const auto text = axis + " → " + titles.last();
+            field->setText(0, missing ? tr("%1 (removed)").arg(text) : text);
+            field->setToolTip(0, missing ? tr("Tag this field again to restore the binding.\n%1").arg(id) : id);
+        };
+        const QStringList axes{"X", "Y", "Z"};
+        for (int j = 0; j < qMin(3, int(group.signalIds.size())); ++j)
+            bind(axes[j], group.signalIds[j]);
+        if (group.attitudeMode == "Euler") {
+            bind("Roll", group.rollSignal);
+            bind("Pitch", group.pitchSignal);
+            bind("Yaw", group.yawSignal);
+        } else if (group.attitudeMode == "Quaternion") {
+            bind("qx", group.qxSignal);
+            bind("qy", group.qySignal);
+            bind("qz", group.qzSignal);
+            bind("qw", group.qwSignal);
+        }
+        root->setText(0, removed.isEmpty() ? group.name : tr("%1 (%2 removed)").arg(group.name, removed.join(", ")));
+    }
+    bindingLabels_.swap(labels);
 }
 
 // Populate or refresh the 3D groups tree from the groups3D_ model
@@ -2450,8 +2254,11 @@ void PlottingManager::updateGroups3DList(QTreeWidget* tree) {
     if (!tree) tree = ui->tree3DGroups;
     if (!tree) return;
 
-    // Prevent duplicate signal connections when rebuilding
-    QObject::disconnect(tree, nullptr, this, nullptr);
+    // Rebuilding clears the selection and can change every group index.
+    selectedGroupIndex_ = -1;
+    if (groupStyleSection) groupStyleSection->setHidden(true);
+    disconnect(tree, &QTreeWidget::itemChanged, this, nullptr);
+    disconnect(tree, &QTreeWidget::itemClicked, this, nullptr);
 
     tree->clear();
     tree->setColumnCount(3);
@@ -2467,25 +2274,6 @@ void PlottingManager::updateGroups3DList(QTreeWidget* tree) {
         it->setData(0, Qt::UserRole, i);
         it->setFlags(it->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
         it->setCheckState(1, g.enabled ? Qt::Checked : Qt::Unchecked);
-        auto addBinding = [&](const QString& axis, const QString& id) {
-            if (id.isEmpty()) return;
-            auto* child = new QTreeWidgetItem(it);
-            child->setText(0, axis + ": " + registry_->displayLabel(id));
-            child->setToolTip(0, id);
-            child->setData(0, Qt::UserRole, i);
-            child->setData(0, Qt::UserRole + 1, id);
-            child->setData(0, Qt::UserRole + 2, axis);
-            child->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
-        };
-        const QStringList axes{"X", "Y", "Z"};
-        for (int j = 0; j < qMin(3, int(g.signalIds.size())); ++j) addBinding(axes[j], g.signalIds[j]);
-        if (g.attitudeMode == "Euler") {
-            addBinding("Roll", g.rollSignal); addBinding("Pitch", g.pitchSignal); addBinding("Yaw", g.yawSignal);
-        } else if (g.attitudeMode == "Quaternion") {
-            addBinding("qx", g.qxSignal); addBinding("qy", g.qySignal);
-            addBinding("qz", g.qzSignal); addBinding("qw", g.qwSignal);
-        }
-
 
         // Delete checkbox in column 2
         auto* chkDel = new QCheckBox(tree);
@@ -2499,6 +2287,8 @@ void PlottingManager::updateGroups3DList(QTreeWidget* tree) {
             ui->plotCanvas->setGroups3D(groups3D_);
         });
     }
+
+    refreshGroupBindings(registry_->listSignals());
 
     // When enable checkbox changes, update the model
     connect(tree, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* it, int col){
@@ -2520,66 +2310,39 @@ void PlottingManager::updateGroups3DList(QTreeWidget* tree) {
     tree->setColumnWidth(1, gcol1w);
     tree->setColumnWidth(2, gcol2w);
 
-    // Selection handling: when a single group is selected, show Group Style section and populate controls
-    connect(tree, &QTreeWidget::itemClicked, this, [this, tree](QTreeWidgetItem* item, int col){
-        if (!item) { selectedGroupIndex_ = -1; groupStyleSection->setHidden(true); return; }
-        int idx = item->data(0, Qt::UserRole).toInt();
-        if (idx < 0 || idx >= groups3D_.size()) { selectedGroupIndex_ = -1; groupStyleSection->setHidden(true); return; }
-        selectedGroupIndex_ = idx;
-        // Show Group Style only when in 3D mode
-        bool is3D = (ui && ui->cmbPlotMode && ui->cmbPlotMode->currentIndex() == 1);
-        if (groupStyleSection) groupStyleSection->setHidden(!is3D);
-        // Populate controls from group
-        const auto& g = groups3D_.at(idx);
-        if (headColorDot) headColorDot->setStyleSheet(QString("border-radius:8px; border:1px solid palette(dark); background:%1;").arg(g.headColor.name()));
-        if (cmbHeadPointStyle) { int pos = cmbHeadPointStyle->findText(g.headPointStyle); if (pos>=0) cmbHeadPointStyle->setCurrentIndex(pos); }
-        if (spinHeadPointSize) spinHeadPointSize->setValue(g.headPointSize);
-        // Hide head color and size rows when Axes style selected since they don't apply.
-        // Always keep the Point Style row visible so the selector remains reachable.
-        bool isAxesStyle = (g.headPointStyle == "Axes");
-        auto setRowVisible = [](QWidget* row, bool on){ if (!row) return; row->setVisible(on); if (!on) { row->setMaximumHeight(0); row->setMinimumHeight(0); } else { row->setMaximumHeight(QWIDGETSIZE_MAX); row->setMinimumHeight(0); } };
-        if (headColorRow) setRowVisible(headColorRow, !isAxesStyle);
-        else { if (headColorDot) headColorDot->setVisible(!isAxesStyle); if (btnHeadPickColor) btnHeadPickColor->setVisible(!isAxesStyle); }
-        if (headPointStyleRow) setRowVisible(headPointStyleRow, true);
-        else if (cmbHeadPointStyle) cmbHeadPointStyle->setVisible(true);
-        if (headPointSizeRow) setRowVisible(headPointSizeRow, !isAxesStyle);
-        else if (spinHeadPointSize) spinHeadPointSize->setVisible(!isAxesStyle);
+    connect(tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
+        const int idx = item ? item->data(0, Qt::UserRole).toInt() : -1;
+        selectedGroupIndex_ = idx >= 0 && idx < groups3D_.size() ? idx : -1;
+        if (groupStyleSection)
+            groupStyleSection->setHidden(selectedGroupIndex_ < 0 || ui->cmbPlotMode->currentIndex() != 1);
+        if (selectedGroupIndex_ < 0) return;
 
-        if (chkTailEnable) chkTailEnable->setChecked(g.tailEnabled);
-        if (editTailTimeSpan) { editTailTimeSpan->blockSignals(true); editTailTimeSpan->setValue(g.tailTimeSpanSec); editTailTimeSpan->blockSignals(false); }
-        if (tailColorDot) tailColorDot->setStyleSheet(QString("border-radius:8px; border:1px solid palette(dark); background:%1;").arg(g.tailPointColor.name()));
-        if (cmbTailPointStyle) { int pos = cmbTailPointStyle->findText(g.tailPointStyle); if (pos>=0) cmbTailPointStyle->setCurrentIndex(pos); }
-        if (spinTailPointSize) spinTailPointSize->setValue(g.tailPointSize);
-        if (tailLineColorDot) tailLineColorDot->setStyleSheet(QString("border-radius:8px; border:1px solid palette(dark); background:%1;").arg(g.tailLineColor.name()));
-        if (cmbTailLineStyle) { int pos = cmbTailLineStyle->findText(g.tailLineStyle); if (pos>=0) cmbTailLineStyle->setCurrentIndex(pos); }
-        if (spinTailLineWidth) spinTailLineWidth->setValue(g.tailLineWidth);
-        if (spinTailDashLength) spinTailDashLength->setValue(g.tailDashLength);
-        if (spinTailGapLength) spinTailGapLength->setValue(g.tailGapLength);
-        // No plot-type widget; point/line visibility is derived from styles.
-        // Toggle visibility of tail controls depending on enabled state
-        if (tailTimeSpanRow) tailTimeSpanRow->setVisible(g.tailEnabled);
-        if (tailPointColorRow) tailPointColorRow->setVisible(g.tailEnabled);
-        if (tailPointStyleRow) tailPointStyleRow->setVisible(g.tailEnabled);
-        if (tailPointSizeRow) tailPointSizeRow->setVisible(g.tailEnabled);
-        if (tailLineColorRow) tailLineColorRow->setVisible(g.tailEnabled);
-        if (tailLineStyleRow) tailLineStyleRow->setVisible(g.tailEnabled);
-        if (tailLineWidthRow) tailLineWidthRow->setVisible(g.tailEnabled);
-        // Dash rows depend on both enabled and dashed style
-        bool isDashed = (cmbTailLineStyle && (cmbTailLineStyle->currentText() == "Dash" || cmbTailLineStyle->currentText() == "Double Dash" || cmbTailLineStyle->currentText() == "Dash-Dot" || cmbTailLineStyle->currentText() == "Dash-Dot-Dot"));
-        if (tailDashLengthRow) tailDashLengthRow->setVisible(g.tailEnabled && isDashed);
-        if (tailGapLengthRow) tailGapLengthRow->setVisible(g.tailEnabled && isDashed);
-        if (tailDashLengthRow) { bool isDashed = (cmbTailLineStyle && (cmbTailLineStyle->currentText() == "Dash" || cmbTailLineStyle->currentText() == "Double Dash" || cmbTailLineStyle->currentText() == "Dash-Dot" || cmbTailLineStyle->currentText() == "Dash-Dot-Dot")); tailDashLengthRow->setVisible(g.tailEnabled && isDashed); }
-        if (tailGapLengthRow) { bool isDashed = (cmbTailLineStyle && (cmbTailLineStyle->currentText() == "Dash" || cmbTailLineStyle->currentText() == "Double Dash" || cmbTailLineStyle->currentText() == "Dash-Dot" || cmbTailLineStyle->currentText() == "Dash-Dot-Dot")); tailGapLengthRow->setVisible(g.tailEnabled && isDashed); }
-        // Update the stored content widget size hint so the tree shrinks to fit
-        if (groupStyleContent && groupStyleItem) {
-        groupStyleContent->adjustSize();
-        groupStyleItem->setSizeHint(0, groupStyleContent->sizeHint());
-        if (ui && ui->treeSettings) {
-            ui->treeSettings->doItemsLayout();
-            ui->treeSettings->updateGeometry();
-            ui->treeSettings->viewport()->update();
-        }
-    }
+        // Loading a style must not trigger edits that replace the shared group list.
+        const Plot3DGroup g = groups3D_.at(idx);
+        const QSignalBlocker headStyle(cmbHeadPointStyle), headSize(spinHeadPointSize);
+        const QSignalBlocker tailEnabled(chkTailEnable), tailTime(editTailTimeSpan);
+        const QSignalBlocker pointStyle(cmbTailPointStyle), pointSize(spinTailPointSize);
+        const QSignalBlocker lineStyle(cmbTailLineStyle), lineWidth(spinTailLineWidth);
+        const QSignalBlocker dashLength(spinTailDashLength), gapLength(spinTailGapLength);
+
+        auto showColor = [](QWidget* dot, const QColor& color) {
+            if (dot) dot->setStyleSheet(QString("border-radius:8px; border:1px solid palette(dark); background:%1;").arg(color.name()));
+        };
+        showColor(headColorDot, g.headColor);
+        showColor(tailColorDot, g.tailPointColor);
+        showColor(tailLineColorDot, g.tailLineColor);
+        cmbHeadPointStyle->setCurrentText(g.headPointStyle);
+        spinHeadPointSize->setValue(g.headPointSize);
+        chkTailEnable->setChecked(g.tailEnabled);
+        editTailTimeSpan->setValue(g.tailTimeSpanSec);
+        cmbTailPointStyle->setCurrentText(g.tailPointStyle);
+        spinTailPointSize->setValue(g.tailPointSize);
+        cmbTailLineStyle->setCurrentText(g.tailLineStyle);
+        spinTailLineWidth->setValue(g.tailLineWidth);
+        spinTailDashLength->setValue(g.tailDashLength);
+        spinTailGapLength->setValue(g.tailGapLength);
+
+        updateGroupStyleRows();
     });
 
 }

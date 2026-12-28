@@ -72,16 +72,6 @@ public:
     void downloadUpdate();
 
     /**
-     * @brief Get the latest version string
-     */
-    QString getLatestVersion() const;
-
-    /**
-     * @brief Check if an update is currently available
-     */
-    bool isUpdateAvailable() const;
-
-    /**
      * @brief Apply the downloaded update
      * @param downloadedFilePath Path to the downloaded update file
      * @param restartApp If true, restart the app after update; if false, just swap and exit
@@ -173,11 +163,6 @@ private:
     bool performLinuxSwap(const QString &newBinaryPath, bool restartApp = true);
     bool performLinuxSwapAt(const QString &newBinaryPath, const QString &target, bool restartApp);
     bool performWindowsSwap(const QString &newBinaryPath, bool restartApp = true);
-
-    // install to per-user location (~/.local/bin) and register a desktop
-    // entry.  invoked when the app is not already installed in the user
-    // bin directory.
-    bool performLinuxUserInstall(const QString &newBinaryPath, bool restartApp = true);
 
 public:
     // public helper that may be called from main() before any UI is

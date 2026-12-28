@@ -39,39 +39,103 @@
 #include "hardware_io/connection_manager.h"
 #include "hardware_io/serial_port.h"
 #include "hardware_io/udp_port.h"
+#include "logging/log_manager.h"
+#include <utility>
 
-port_read_thread::port_read_thread(QObject* parent, generic_thread_settings *new_settings)
-    : generic_thread(parent, new_settings)
+port_read_thread::port_read_thread(QObject* parent, generic_thread_settings *new_settings, Generic_Port *port,
+                                   VehicleReportStore::Input reports)
+    : generic_thread(parent, new_settings), port_(port), reports_(std::move(reports))
 {
+}
+
+void port_read_thread::receive(const QByteArray &bytes)
+{
+    if (bytes.isEmpty()) return;
+    QMutexLocker lock(mutex);
+    // Forwarding has already completed. Bound parser backlog independently.
+    constexpr qsizetype limit = 1024 * 1024;
+    if (pending_.size() + bytes.size() > limit) {
+        pending_.clear();
+        reset_parser_ = true;
+    }
+    pending_.append(bytes.right(limit));
+    available_.wakeOne();
+}
+
+void port_read_thread::stop()
+{
+    requestInterruption();
+    {
+        QMutexLocker lock(mutex);
+        available_.wakeOne();
+    }
+    wait();
+    pending_.clear();
+    samples_.clear();
+    skipped_ = 0;
+    reset_parser_ = false;
 }
 
 void port_read_thread::run()
 {
     const quint64 generation = property("generation").toULongLong();
-    while (!(QThread::currentThread()->isInterruptionRequested()))
-    {
-        // Keep processing messages as long as they are available
-        bool message_processed = false;
-        do {
-            mavlink_message_t* message = new mavlink_message_t;
-            void* ptr = static_cast<mavlink_message_t*>(message);
-            if (emit read_message(ptr, static_cast<int>(MAVLINK_COMM_0)))
-            {
-                emit message_received(ptr, QDateTime::currentMSecsSinceEpoch(), generation);
-                emit write_message(ptr);
-                message_processed = true; // Continue processing more messages
-            } else {
-                delete message;
-                message_processed = false; // No more messages, exit inner loop
+    mavlink_message_t frame{}, message{};
+    mavlink_status_t parser{}, status{};
+    QByteArray bytes;
+    for (;;) {
+        {
+            QMutexLocker lock(mutex);
+            while (pending_.isEmpty() && !isInterruptionRequested())
+                available_.wait(mutex);
+            if (isInterruptionRequested()) return;
+            if (reset_parser_) {
+                parser = {};
+                frame = {};
+                reset_parser_ = false;
+                qWarning() << "MAVLink parser backlog exceeded 1 MiB";
             }
-        } while (message_processed && !(QThread::currentThread()->isInterruptionRequested()));
-        
-        // Only sleep when no messages are available
-        sleep(std::chrono::nanoseconds{static_cast<uint64_t>(1.0E9/static_cast<double>(generic_thread_settings_.update_rate_hz))});
+            bytes.clear();
+            bytes.swap(pending_);
+        }
+        for (const auto byte : std::as_const(bytes)) {
+            if (mavlink_frame_char_buffer(&frame, &parser, uint8_t(byte), &message, &status)
+                    != MAVLINK_FRAMING_OK) continue;
+            const auto timestamp = QDateTime::currentMSecsSinceEpoch();
+            reports_(generation, message, timestamp);
+            log_manager::instance().log_incoming_message(port_->logical_name(), message);
+            QMutexLocker lock(mutex);
+            if (samples_.size() >= 4096) {
+                samples_.pop_front();
+                ++skipped_;
+            }
+            samples_.push_back({message, timestamp, generation});
+            if (!delivery_pending_) {
+                delivery_pending_ = true;
+                QMetaObject::invokeMethod(this, &port_read_thread::deliver, Qt::QueuedConnection);
+            }
+        }
     }
 }
 
-
+// The QThread object itself belongs to the manager thread. Post at most one
+// notification per port and let other UI events run between bounded batches.
+void port_read_thread::deliver()
+{
+    for (int i = 0; i < 128; ++i) {
+        QMutexLocker lock(mutex);
+        if (samples_.empty()) {
+            delivery_pending_ = false;
+            return;
+        }
+        const auto skipped = std::exchange(skipped_, 0);
+        const auto sample = samples_.front();
+        samples_.pop_front();
+        lock.unlock();
+        if (skipped) qWarning() << "MAVLink display backlog, skipped samples:" << skipped;
+        emit message_received(sample.message, sample.timestamp, sample.generation);
+    }
+    QMetaObject::invokeMethod(this, &port_read_thread::deliver, Qt::QueuedConnection);
+}
 
 system_status_thread::system_status_thread(QObject* parent, generic_thread_settings* settings_in_, kgroundcontrol_settings* kground_control_settings_in_)
     : generic_thread(parent, settings_in_)
@@ -90,7 +154,9 @@ void system_status_thread::run()
     while (!(QThread::currentThread()->isInterruptionRequested()))
     {
         mavlink_message_t message;
+        QMutexLocker lock(mutex);
         mavlink_msg_heartbeat_pack(kgroundcontrol_settings_.sysid, kgroundcontrol_settings_.compid, &message, MAV_TYPE_GCS, MAV_AUTOPILOT_INVALID, MAV_MODE_GUIDED_ARMED, 0, MAV_STATE_ACTIVE);
+        lock.unlock();
         // Serialise to bytes here (background thread) so the QueuedConnection
         // carries a deep-copied QByteArray instead of a raw stack pointer.
         uint8_t buf[MAVLINK_MAX_PACKET_LEN];
@@ -115,6 +181,8 @@ connection_manager::connection_manager(QObject* parent)
     : QObject(parent)
 {
     mutex = new QMutex;
+    io_thread_.setObjectName("Port I/O");
+    io_thread_.start(QThread::HighPriority);
     QSettings identities;
     quint64 nextId = identities.value("connection_identity/next_id", 1).toULongLong();
     identities.beginGroup("connection_manager");
@@ -138,6 +206,8 @@ connection_manager::connection_manager(QObject* parent)
 connection_manager::~connection_manager()
 {
     remove_all(false);
+    io_thread_.quit();
+    io_thread_.wait();
     delete mutex;
 }
 
@@ -262,6 +332,7 @@ bool connection_manager::add(QString new_port_name, \
 {    
     if (new_port_name.trimmed().isEmpty() || new_port_name.contains('/') ||
         new_port_name.contains('\\') || port_id(new_port_name) != 0) return false;
+    if (!mavlink_manager_) return false;
     this->mavlink_manager_ = mavlink_manager_;
     Generic_Port* port_ = nullptr;
     port_read_thread* new_port_thread;
@@ -297,20 +368,27 @@ bool connection_manager::add(QString new_port_name, \
     port_->setProperty("active", false);
     connect(port_, &Generic_Port::connection_failed, this, [this, id, port = QPointer<Generic_Port>(port_)](const QString &error, quint64 generation) {
         if (!port || !port->property("active").toBool() || port->property("generation").toULongLong() != generation) return;
-        port->setProperty("lastError", error);
+        QMetaObject::invokeMethod(port, [port, error] { port->setProperty("lastError", error); }, Qt::QueuedConnection);
         set_enabled(port_name(id), false);
     }, Qt::QueuedConnection);
 
 
-    new_port_thread = new port_read_thread(this, thread_settings_);
-    port_->setParent(new_port_thread);
-    connect(new_port_thread, &port_read_thread::read_message, port_, &Generic_Port::read_message, Qt::DirectConnection);
-    connect(new_port_thread, &port_read_thread::message_received, mavlink_manager_,
-            [manager = mavlink_manager_, port = QPointer<Generic_Port>(port_), id](void *message, qint64 timestamp, quint64 generation) {
-        if (port && port->property("active").toBool() && port->property("generation").toULongLong() == generation)
-            manager->update_from_source(id, message, timestamp, generation);
-        else delete static_cast<mavlink_message_t *>(message);
+    auto *reports = mavlink_manager_->report_store();
+    connect(port_, &Generic_Port::commandSent, reports, &VehicleReportStore::noteCommand, Qt::QueuedConnection);
+    new_port_thread = new port_read_thread(this, thread_settings_, port_, reports->input(id));
+    port_->setParent(nullptr);
+    port_->moveToThread(&io_thread_);
+    connect(reports, &VehicleReportStore::outbound, port_,
+            [port = port_, id](quint64 connection, quint64 session, const QByteArray &bytes) {
+        if (connection == id && port->property("generation").toULongLong() == session)
+            port->write_to_port(bytes);
     }, Qt::QueuedConnection);
+    connect(port_, &Generic_Port::bytes_received, new_port_thread, &port_read_thread::receive, Qt::DirectConnection);
+    connect(new_port_thread, &port_read_thread::message_received, mavlink_manager_,
+            [manager = mavlink_manager_, port = port_, id](const mavlink_message_t &message, qint64 timestamp, quint64 generation) {
+        if (port->property("active").toBool() && port->property("generation").toULongLong() == generation)
+            manager->update_from_source(id, message, timestamp);
+    });
 
     mutex->lock();
     name_ids_.insert(name_key(new_port_name), id);
@@ -352,13 +430,8 @@ bool connection_manager::remove(QString port_name_, bool remove_settings)
     {
         if (port_name_.compare(port_names[i]) == 0)
         {
-            Ports[i]->setProperty("active", false);
-            //tell thread it has to quit:
-            PortThreads[i]->requestInterruption();
-
-            if (heartbeat_emited[i]) disconnect(systhread_, &system_status_thread::send_heartbeat_bytes, Ports[i], &Generic_Port::write_to_port);
-            disconnect(PortThreads[i], &port_read_thread::read_message, Ports[i], &Generic_Port::read_message);
-
+            auto *port = Ports[i];
+            disconnect(systhread_, &system_status_thread::send_heartbeat_bytes, port, &Generic_Port::write_to_port);
             //update routing table:
             remove_routing(port_name_, remove_settings);
             routing_table.remove(i); //remove current column
@@ -376,24 +449,14 @@ bool connection_manager::remove(QString port_name_, bool remove_settings)
             }
 
 
-            //check the status of the thread:
-            for (int ii = 0; ii < 300; ii++)
-            {
-                if (!PortThreads[i]->isRunning())
-                {
-                    break;
-                }
-                else if (ii == 299) //too long!, let's just end it...
-                {
-                    (new QErrorMessage)->showMessage("Error: failed to gracefully stop the thread, manually terminating...\n");
-                    PortThreads[i]->terminate();
-                }
-                //let's give it some time to exit cleanly
-                QThread::sleep(std::chrono::nanoseconds{static_cast<uint64_t>(1.0E9/static_cast<double>(100))});
-            }
-            Ports[i]->stop();
-            PortThreads[i]->wait();
-            delete PortThreads[i]; // also deletes its port and disconnects all wiring
+            QMetaObject::invokeMethod(port, [port, owner = thread()] {
+                port->setProperty("active", false);
+                port->stop();
+                port->moveToThread(owner);
+            }, Qt::BlockingQueuedConnection);
+            PortThreads[i]->stop();
+            delete PortThreads[i];
+            delete port;
 
             const quint64 removedId = port_id(port_name_);
             name_ids_.remove(name_key(port_name_));
@@ -473,33 +536,16 @@ int connection_manager::write_mavlink_msg_2port(QString port_name_, void* msg_)
     QMutexLocker locker(mutex);
     auto *port = id_ports_.value(port_id(port_name_));
     if (!msg_ || !port || !port->property("active").toBool()) return -1;
-    return port->write_message(msg_);
+    int written = -1;
+    QMetaObject::invokeMethod(port, [&] { written = port->write_message(msg_); },
+                              Qt::BlockingQueuedConnection);
+    return written;
 }
 
 bool connection_manager::can_command(QString port, uint8_t system, mavlink_enums::mavlink_component_id component)
 {
     return is_enabled(port) && mavlink_manager_ && mavlink_manager_->source_has_endpoint(port_id(port), system, component);
 }
-
-void connection_manager::write_report_request(quint64 connection, quint64 session, const QByteArray &bytes)
-{
-    auto *port = id_ports_.value(connection);
-    if (port && port->property("active").toBool() && port->property("generation").toULongLong() == session)
-        port->write_to_port(bytes);
-}
-
-// void connection_manager::relay_parsed_hearbeat(void* parsed_heartbeat_msg_)
-// {
-//     mutex->lock();
-//     for (int i = 0; i < n_connections; i++)
-//     {
-//         if (heartbeat_emited[i])
-//         {
-//             Ports[i]->write_message(parsed_heartbeat_msg_);
-//         }
-//     }
-//     mutex->unlock();
-// }
 
 void connection_manager::remove_all(bool remove_settings)
 {
@@ -512,28 +558,7 @@ void connection_manager::remove_all(bool remove_settings)
         remove(port_names[0], remove_settings);
     }
 
-    //check back with the system thread:
-    if (systhread_ != NULL)
-    {
-
-        for (int ii = 0; ii < 300; ii++)
-        {
-            if (!systhread_->isRunning() && systhread_->isFinished())
-            {
-                break;
-            }
-            else if (ii == 299)
-            {
-                (new QErrorMessage)->showMessage("Error: failed to gracefully stop the system thread, manually terminating...\n");
-                systhread_->terminate();
-            }
-
-            QThread::sleep(std::chrono::nanoseconds{static_cast<uint64_t>(1.0E9/static_cast<double>(100))});
-        }
-
-        // delete systhread_;
-        // systhread_ = nullptr;
-    }
+    if (systhread_) systhread_->wait();
 }
 
 bool connection_manager::get_port_settings(QString port_name_, void* settings_)
@@ -585,7 +610,7 @@ QString connection_manager::get_port_settings_QString(QString port_name_)
         out += emit port_settings_QString_request();
 
         out += "\nThread Settings:\n";
-        out += emit port_read_thread_settings_QString_request();
+        out += "Processing on arrival\n" + (emit port_read_thread_settings_QString_request());
 
         out += "\nRelay Targets:";
         if (routing_table[index].size() > 0)
@@ -634,7 +659,8 @@ bool connection_manager::add_routing(QString source, QString target)
     const quint64 id = port_id(target);
     if (!routing_table[index].contains(id)) {
         connect(Ports[index], &Generic_Port::ready_to_forward_new_data,
-                destination, &Generic_Port::write_to_port, Qt::UniqueConnection);
+                destination, &Generic_Port::write_to_port,
+                static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::UniqueConnection));
         routing_table[index].append(id);
     }
     return true;
@@ -683,21 +709,6 @@ void connection_manager::update_kgroundcontrol_settings(kgroundcontrol_settings*
     emit kgroundcontrol_settings_updated(kground_control_settings_in_);
 }
 
-bool connection_manager::get_ports(QVector<QString> &port_names_out, QVector<Generic_Port*> &Ports_out)
-{
-    mutex->lock();
-    port_names_out.clear();
-    Ports_out.clear();
-    if (n_connections > 0)
-    {
-        port_names_out = QVector<QString>(port_names);
-        Ports_out = QVector<Generic_Port*>(Ports);
-        mutex->unlock();
-        return true;
-    }
-    mutex->unlock();
-    return false;
-}
 bool connection_manager::get_port(QString name, Generic_Port **port)
 {
     if (!port) return false;
@@ -780,19 +791,22 @@ bool connection_manager::set_enabled(const QString &name, bool enabled)
     if (index < 0) return false;
     auto *port = Ports[index];
     auto *thread = PortThreads[index];
-    port->setProperty("active", false);
     const quint64 generation = port->property("generation").toULongLong() + 1;
-    port->setProperty("generation", generation);
     disconnect(systhread_, &system_status_thread::send_heartbeat_bytes, port, &Generic_Port::write_to_port);
-    thread->requestInterruption();
-    thread->wait();
-    port->stop();
+    QMetaObject::invokeMethod(port, [port, generation] {
+        port->setProperty("active", false);
+        port->setProperty("generation", generation);
+        port->stop();
+    }, Qt::BlockingQueuedConnection);
+    thread->stop();
     if (mavlink_manager_) mavlink_manager_->remove_source(port_id(name));
     if (enabled) {
-        port->setProperty("lastError", QString());
-        enabled = port->start() == 0;
-        port->setProperty("active", enabled);
-        if (!enabled) port->stop();
+        QMetaObject::invokeMethod(port, [&] {
+            port->setProperty("lastError", QString());
+            enabled = port->start() == 0;
+            port->setProperty("active", enabled);
+            if (!enabled) port->stop();
+        }, Qt::BlockingQueuedConnection);
         if (enabled) {
             QSettings saved;
             saved.beginGroup("connection_manager");
@@ -830,7 +844,7 @@ bool connection_manager::edit(const QString &name, connection_type type, void *s
     else static_cast<udp_settings *>(settings)->save(saved);
     threadSettings->save(saved);
     Ports[index]->load_settings(saved);
-    Ports[index]->setProperty("lastError", QString());
+    QMetaObject::invokeMethod(Ports[index], [port = Ports[index]] { port->setProperty("lastError", QString()); }, Qt::BlockingQueuedConnection);
     PortThreads[index]->update_settings(threadSettings);
     heartbeat_emited[index] = Ports[index]->is_heartbeat_emited();
     saved.endGroup();

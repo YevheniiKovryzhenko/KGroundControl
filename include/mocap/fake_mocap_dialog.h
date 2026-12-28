@@ -36,7 +36,7 @@
 #define FAKE_MOCAP_DIALOG_H
 
 #include <QDialog>
-#include "settings.h"
+#include "general/settings.h"
 
 namespace Ui { class FakeMocapDialog; }
 

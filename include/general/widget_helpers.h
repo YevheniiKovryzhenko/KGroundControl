@@ -32,41 +32,60 @@
  *
  ****************************************************************************/
 
-#ifndef THREADS_H
-#define THREADS_H
+#pragma once
 
+#include <QMetaEnum>
+#include <QStringList>
 #include <QThread>
 
-#include "settings.h"
+class QListWidget;
+class QPushButton;
 
-/*
- * Generic Thread Class
- *
- * This object is a convinient extension for the Qt native
- * QThread class. The primary goal is to generalize
- * initialization and configuration of all threads used in this project
- */
-class generic_thread : public QThread
+namespace enum_helpers {
+template <typename T>
+QString value2key(T value)
 {
-    Q_OBJECT
+    return QMetaEnum::fromType<T>().valueToKey(value);
+}
 
-public:
-    generic_thread(QObject* parent, generic_thread_settings* settings_in_);
-    ~generic_thread();
+template <typename T>
+bool key2value(const QString &key, T &value)
+{
+    bool ok = false;
+    const int result = QMetaEnum::fromType<T>().keyToValue(key.toLatin1().constData(), &ok);
+    if (ok) value = static_cast<T>(result);
+    return ok;
+}
 
-    void save_settings(QSettings &qsettings);
-    void load_settings(QSettings &qsettings);
+template <typename T>
+QStringList get_all_keys_list()
+{
+    const auto meta = QMetaEnum::fromType<T>();
+    QStringList keys;
+    keys.reserve(meta.keyCount());
+    for (int i = 0; i < meta.keyCount(); ++i) keys.append(QString::fromLatin1(meta.key(i)));
+    return keys;
+}
 
-    static QStringList get_all_priorities(void);
+template <typename T>
+QList<T> get_all_vals_list()
+{
+    const auto meta = QMetaEnum::fromType<T>();
+    QList<T> values;
+    values.reserve(meta.keyCount());
+    for (int i = 0; i < meta.keyCount(); ++i) values.append(static_cast<T>(meta.value(i)));
+    return values;
+}
+} // namespace enum_helpers
 
-public slots:
-    void update_settings(generic_thread_settings* settings_in_);
+namespace widget_helpers {
+namespace Priority {
+extern const QStringList keys;
+bool key2value(const QString &key, QThread::Priority &value);
+QString value2key(QThread::Priority value);
+int index(QThread::Priority value);
+}
 
-    QString get_settings_QString(void);
-
-protected:
-    QMutex* mutex;
-    generic_thread_settings generic_thread_settings_;
-};
-
-#endif // THREADS_H
+void installConnectionRows(QListWidget *list, bool showStatus = true);
+void setCommandButtonActive(QPushButton *button, bool active);
+} // namespace widget_helpers

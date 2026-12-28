@@ -103,53 +103,9 @@ bool Serial_Port::toggle_heartbeat_emited(bool val)
 // ------------------------------------------------------------------------------
 void Serial_Port::read_port(void)
 {
-    mutex->lock();
-    QByteArray new_data = Port->readAll();
-    bytearray.append(new_data);
-    mutex->unlock();
-
-    emit ready_to_forward_new_data(new_data);
-}
-// ------------------------------------------------------------------------------
-//   Read from Internal Buffer and Parse MAVLINK message
-// ------------------------------------------------------------------------------
-bool Serial_Port::read_message(void* message, int mavlink_channel_)
-{
-    Q_UNUSED(mavlink_channel_);
-    bool msgReceived = false;
-    mavlink_status_t status{};
-
-    mutex->lock();
-    if (bytearray.size() > 0)
-    {
-        // --------------------------------------------------------------------------
-        //   PARSE MESSAGE
-        // --------------------------------------------------------------------------
-        int i;
-        for (i = 0; i < bytearray.size(); i++)
-        {
-            // the parsing
-            msgReceived = static_cast<bool>(mavlink_frame_char_buffer(&parser_message_, &parser_status_, static_cast<uint8_t>(bytearray[i]), static_cast<mavlink_message_t*>(message), &status) == MAVLINK_FRAMING_OK);
-            if (msgReceived) break;
-        }
-        if (msgReceived) bytearray.remove(0, i + 1);
-        else bytearray.clear();
-    }
-    lastStatus = status;
-    mutex->unlock();
-
-    if (msgReceived && status.packet_rx_drop_count > 0)
-    {
-        qDebug() << "ERROR: DROPPED " + QString::number(status.packet_rx_drop_count) + "PACKETS\n";
-    }
-
-    if (msgReceived)
-    {
-        log_manager::instance().log_incoming_message(logical_name(), *static_cast<mavlink_message_t*>(message));
-    }
-
-    // Done!
-    return msgReceived;
+    const auto bytes = Port->readAll();
+    emit ready_to_forward_new_data(bytes);
+    emit bytes_received(bytes);
 }
 
 // ------------------------------------------------------------------------------
@@ -181,6 +137,7 @@ int Serial_Port::write_to_port(QByteArray message)
 
     // Write packet via serial link
     int len = Port->write(message);
+    if (len > 0) Port->flush();
 
     // Unlock
     mutex->unlock();
@@ -206,9 +163,6 @@ int Serial_Port::write_to_port(QByteArray message)
 char Serial_Port::start(void)
 {
     exiting = false;
-    bytearray.clear();
-    parser_message_ = {};
-    parser_status_ = {};
     // --------------------------------------------------------------------------
     //   SETUP PORT AND OPEN PORT
     // --------------------------------------------------------------------------
@@ -240,8 +194,7 @@ char Serial_Port::start(void)
     // --------------------------------------------------------------------------
     //   CONNECTED!
     // --------------------------------------------------------------------------
-    lastStatus.packet_rx_drop_count = 0;
-    connect(Port, &QSerialPort::readyRead, this, &Serial_Port::read_port);
+    connect(Port, &QSerialPort::readyRead, this, &Serial_Port::read_port, Qt::DirectConnection);
 
     return 0;
 }
@@ -261,23 +214,6 @@ void Serial_Port::stop()
 }
 
 // ------------------------------------------------------------------------------
-//   Read Port with Lock
-// ------------------------------------------------------------------------------
-int Serial_Port::_read_port(char* cp)
-{
-    // Lock
-    mutex->lock();
-
-    int result = Port->read(cp,1);
-
-    // Unlock
-    mutex->unlock();
-
-    return result;
-}
-
-
-// ------------------------------------------------------------------------------
 //   Write Port with Lock
 // ------------------------------------------------------------------------------
 int Serial_Port::_write_port(char *buf, unsigned len)
@@ -288,6 +224,7 @@ int Serial_Port::_write_port(char *buf, unsigned len)
 
     // Write packet via serial link
     const int written = property("active").toBool() && Port && Port->isOpen() ? Port->write(buf, len) : -1;
+    if (written > 0) Port->flush();
 
     // Unlock
     mutex->unlock();

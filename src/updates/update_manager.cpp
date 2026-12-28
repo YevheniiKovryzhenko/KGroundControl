@@ -18,8 +18,8 @@
  *
  ****************************************************************************/
 
-#include "update_manager.h"
-#include "update_manifest.h"
+#include "updates/update_manager.h"
+#include "updates/update_manifest.h"
 #include <QSaveFile>
 #include <QTemporaryDir>
 #include <QScopeGuard>
@@ -296,16 +296,6 @@ void UpdateManager::downloadUpdate()
     });
 }
 
-QString UpdateManager::getLatestVersion() const
-{
-    return m_latestVersion;
-}
-
-bool UpdateManager::isUpdateAvailable() const
-{
-    return m_updateAvailable;
-}
-
 bool UpdateManager::applyUpdate(const QString &downloadedFilePath, bool restartApp)
 {
     if (m_installPending) return true;
@@ -566,11 +556,6 @@ exit $exitCode
     return true;
 }
 #endif
-
-bool UpdateManager::performLinuxUserInstall(const QString &newBinaryPath, bool restartApp)
-{
-    return performLinuxSwap(newBinaryPath, restartApp);
-}
 
 // make sure a copy of the embedded icon lives in the user's theme
 // directory so desktop environments always have a file to reference.

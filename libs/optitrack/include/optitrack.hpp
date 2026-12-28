@@ -67,6 +67,9 @@ class mocap_optitrack : public QObject
 {
     Q_OBJECT
 
+signals:
+    void data_available();
+
 public:
     explicit mocap_optitrack(QObject *parent = nullptr);
     ~mocap_optitrack();

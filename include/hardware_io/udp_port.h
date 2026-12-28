@@ -40,7 +40,7 @@
 #include <QNetworkDatagram>
 
 #include "hardware_io/generic_port.h"
-#include "settings.h"
+#include "general/settings.h"
 #include "all/mavlink.h"
 
 /*
@@ -69,7 +69,6 @@ public:
 
     // void cleanup(void);
 public slots:
-    bool read_message(void* message, int mavlink_channel_);
     int write_message(void* message);
     int write_to_port(QByteArray message);
 
@@ -84,12 +83,6 @@ private:
     QUdpSocket* Port = nullptr;
     QMutex* mutex = nullptr;
 
-    mavlink_message_t parser_message_{};
-    mavlink_status_t parser_status_{};
-    mavlink_status_t lastStatus{};
-
-    // bool _read_port(QNetworkDatagram* datagram);
-    // int _read_port(char* cp);
     int _write_port(char *buf, unsigned len);
 
     bool exiting = false;
@@ -97,7 +90,6 @@ private:
     udp_settings settings;
 
     // QNetworkDatagram datagram;
-    QByteArray bytearray;
 
 };
 

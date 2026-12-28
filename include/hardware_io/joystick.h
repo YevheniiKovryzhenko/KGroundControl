@@ -41,24 +41,18 @@
 #include <QSettings>
 
 #include "SDL.h"
-#include <QDateTime>
 
 /* Per-axis calibration and mapping entry */
 struct CalibrationEntry
 {
     double raw_min = -1.0;
-    double raw_center = 0.0;
     double raw_max = 1.0;
-    double deadzone = 0.02;
-    double scale = 1.0;
     bool invert = false;
     int mapped_role = -1; // -1 == unassigned
-    QDateTime updated;
-    int version = 1;
 
     // Output mapping settings
-    double output_min = 1000.0;
-    double output_max = 2000.0;
+    double output_min = -1.0;
+    double output_max = 1.0;
     double output_deadzone = 0.0;
 };
 
@@ -152,8 +146,10 @@ public:
 public slots:
     void rumble(const QJoystickRumble &request);
 
+    void publish(SDL_Event event);
+    static int hatAngle(Uint8 value);
+
 private slots:
-    void update();
     void configureJoystick(const SDL_Event *event);
 
 private:
@@ -210,8 +206,6 @@ public:
     /* Calibration persistence API */
     void saveCalibration(const QString &hardwareId);
     void loadCalibration(const QString &hardwareId);
-    CalibrationEntry calibrationForAxis(const QString &hardwareId, int axis) const;
-    int roleForButton(const QString &hardwareId, int button) const;
     bool exportCalibration(const QString &hardwareId, const QString &path) const;
     bool importCalibrationToHardware(const QString &path, const QString &hardwareId);
     void clearAllCalibrations();

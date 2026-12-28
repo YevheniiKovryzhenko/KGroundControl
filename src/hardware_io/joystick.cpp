@@ -53,6 +53,7 @@ SDL_Joysticks::SDL_Joysticks(QObject *parent)
     : QObject(parent)
 {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
     // Initialize SDL joystick subsystem; keep audio/haptic subsystems available.
     if (SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC | SDL_INIT_AUDIO) != 0)
     {
@@ -64,8 +65,14 @@ SDL_Joysticks::SDL_Joysticks(QObject *parent)
     for (int i = 0; i < num; ++i)
         getJoystick(i);
 
-    // Start the periodic update loop which polls SDL events.
-    QTimer::singleShot(10, Qt::PreciseTimer, this, SLOT(update()));
+    // Video events must still be pumped by the window thread.
+    auto *pump = new QTimer(this);
+    connect(pump, &QTimer::timeout, this, [] {
+        if (SDL_WasInit(SDL_INIT_VIDEO)) SDL_PumpEvents();
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_JOYAXISMOTION - 1);
+        SDL_FlushEvents(SDL_JOYDEVICEREMOVED + 1, SDL_LASTEVENT);
+    });
+    pump->start(16);
 }
 
 SDL_Joysticks::~SDL_Joysticks()
@@ -97,51 +104,45 @@ void SDL_Joysticks::rumble(const QJoystickRumble &request)
     Q_UNUSED(request);
 }
 
-void SDL_Joysticks::update()
+void SDL_Joysticks::publish(SDL_Event sdl_event)
 {
-    SDL_Event sdl_event;
-    while (SDL_PollEvent(&sdl_event))
+    switch (sdl_event.type)
     {
-        /* Only handle raw joystick events: device add/remove, axis, button, hat */
-        switch (sdl_event.type)
-        {
-        case SDL_JOYDEVICEADDED:
-            // New physical device connected; initialize it.
+    case SDL_JOYDEVICEADDED:
+        // New physical device connected; initialize it.
+        if (!m_joysticks.contains(SDL_JoystickGetDeviceInstanceID(sdl_event.jdevice.which)))
             configureJoystick(&sdl_event);
-            break;
-        case SDL_JOYDEVICEREMOVED: {
-            // Device removed: close SDL handle and remove from our registry.
-            SDL_Joystick *js = SDL_JoystickFromInstanceID(sdl_event.jdevice.which);
-            if (js)
-                SDL_JoystickClose(js);
+        break;
+    case SDL_JOYDEVICEREMOVED: {
+        // Device removed: close SDL handle and remove from our registry.
+        SDL_Joystick *js = SDL_JoystickFromInstanceID(sdl_event.jdevice.which);
+        if (js)
+            SDL_JoystickClose(js);
 
-            if (m_joysticks.contains(sdl_event.jdevice.which))
-            {
-                delete m_joysticks[sdl_event.jdevice.which];
-                m_joysticks.remove(sdl_event.jdevice.which);
-                emit countChanged();
-            }
-        }
-            break;
-        case SDL_JOYAXISMOTION:
-            // Forward axis movement
-            if (m_joysticks.contains(sdl_event.jaxis.which)) emit axisEvent(getAxisEvent(&sdl_event));
-            break;
-        case SDL_JOYBUTTONUP:
-        case SDL_JOYBUTTONDOWN:
-            // Forward button events
-            if (m_joysticks.contains(sdl_event.jbutton.which)) emit buttonEvent(getButtonEvent(&sdl_event));
-            break;
-        case SDL_JOYHATMOTION:
-            // Forward POV (hat) changes
-            if (m_joysticks.contains(sdl_event.jhat.which)) emit POVEvent(getPOVEvent(&sdl_event));
-            break;
-        default:
-            break;
+        if (m_joysticks.contains(sdl_event.jdevice.which))
+        {
+            delete m_joysticks[sdl_event.jdevice.which];
+            m_joysticks.remove(sdl_event.jdevice.which);
+            emit countChanged();
         }
     }
-
-    QTimer::singleShot(10, Qt::PreciseTimer, this, SLOT(update()));
+        break;
+    case SDL_JOYAXISMOTION:
+        // Forward axis movement
+        if (m_joysticks.contains(sdl_event.jaxis.which)) emit axisEvent(getAxisEvent(&sdl_event));
+        break;
+    case SDL_JOYBUTTONUP:
+    case SDL_JOYBUTTONDOWN:
+        // Forward button events
+        if (m_joysticks.contains(sdl_event.jbutton.which)) emit buttonEvent(getButtonEvent(&sdl_event));
+        break;
+    case SDL_JOYHATMOTION:
+        // Forward POV (hat) changes
+        if (m_joysticks.contains(sdl_event.jhat.which)) emit POVEvent(getPOVEvent(&sdl_event));
+        break;
+    default:
+        break;
+    }
 }
 
 void SDL_Joysticks::configureJoystick(const SDL_Event *event)
@@ -264,13 +265,8 @@ void QJoysticks::saveCalibration(const QString &hardwareId)
         {
             const CalibrationEntry &c = dev->axisCalibration.at(i);
             s.setValue("raw_min", c.raw_min);
-            s.setValue("raw_center", c.raw_center);
             s.setValue("raw_max", c.raw_max);
-            s.setValue("deadzone", c.deadzone);
-            s.setValue("scale", c.scale);
             s.setValue("invert", c.invert);
-            s.setValue("updated", c.updated.toMSecsSinceEpoch());
-            s.setValue("version", c.version);
             
             // Output settings
             s.setValue("output_min", c.output_min);
@@ -369,22 +365,15 @@ void QJoysticks::loadCalibration(const QString &hardwareId)
         s.beginGroup(QString::number(i));
         CalibrationEntry c;
         c.raw_min = s.value("raw_min", c.raw_min).toDouble();
-        c.raw_center = s.value("raw_center", c.raw_center).toDouble();
         c.raw_max = s.value("raw_max", c.raw_max).toDouble();
-        c.deadzone = s.value("deadzone", c.deadzone).toDouble();
-        c.scale = s.value("scale", c.scale).toDouble();
         c.invert = s.value("invert", c.invert).toBool();
         
         // Strictly parse the string role name
         c.mapped_role = parseRoleValue(s.value("mapped_role"), c.mapped_role);
         
-        qint64 ms = s.value("updated", 0).toLongLong();
-        if (ms) c.updated = QDateTime::fromMSecsSinceEpoch(ms);
-        c.version = s.value("version", c.version).toInt();
-        
         // Output settings
-        c.output_min = s.value("output_min", 1000.0).toDouble();
-        c.output_max = s.value("output_max", 2000.0).toDouble();
+        c.output_min = s.value("output_min", c.output_min).toDouble();
+        c.output_max = s.value("output_max", c.output_max).toDouble();
         c.output_deadzone = s.value("output_deadzone", 0.0).toDouble();
         dev->axisCalibration.append(c);
         s.endGroup();
@@ -429,32 +418,6 @@ void QJoysticks::loadCalibration(const QString &hardwareId)
     s.endGroup();
 }
 
-CalibrationEntry QJoysticks::calibrationForAxis(const QString &hardwareId, int axis) const
-{
-    for (QJoystickDevice *d : m_devices)
-    {
-        if (d->hardwareId == hardwareId)
-        {
-            if (axis >= 0 && axis < d->axisCalibration.count()) return d->axisCalibration.at(axis);
-            break;
-        }
-    }
-    return CalibrationEntry();
-}
-
-int QJoysticks::roleForButton(const QString &hardwareId, int button) const
-{
-    for (QJoystickDevice *d : m_devices)
-    {
-        if (d->hardwareId == hardwareId)
-        {
-            if (button >= 0 && button < d->buttonRole.count()) return d->buttonRole.at(button);
-            break;
-        }
-    }
-    return -1;
-}
-
 bool QJoysticks::exportCalibration(const QString &hardwareId, const QString &path) const
 {
     if (hardwareId.isEmpty() || path.isEmpty()) return false;
@@ -475,16 +438,11 @@ bool QJoysticks::exportCalibration(const QString &hardwareId, const QString &pat
         const CalibrationEntry &c = dev->axisCalibration.at(i);
         QJsonObject o;
         o["raw_min"] = c.raw_min;
-        o["raw_center"] = c.raw_center;
         o["raw_max"] = c.raw_max;
-        o["deadzone"] = c.deadzone;
-        o["scale"] = c.scale;
         o["invert"] = c.invert;
         o["output_min"] = c.output_min;
         o["output_max"] = c.output_max;
         o["output_deadzone"] = c.output_deadzone;
-        o["updated"] = static_cast<qint64>(c.updated.toMSecsSinceEpoch());
-        o["version"] = c.version;
 
         // Dynamic string conversion for axis role
         const char* key = metaEnum.valueToKey(c.mapped_role);
@@ -540,20 +498,38 @@ bool QJoysticks::importCalibrationToHardware(const QString &path, const QString 
     if (!doc.isObject()) return false;
     QJsonObject root = doc.object();
 
-    if(!root.contains("axes") || !root.value("axes").isArray() || !root.value("buttons").isArray())return false;
-    if(root.value("axes").toArray().size()>128 || root.value("buttons").toArray().size()>512 || root.value("povs").toArray().size()>64)return false;
-    for(const auto value:root.value("axes").toArray()) {
-        if(!value.isObject())return false;const auto axis=value.toObject();
-        for(const auto &key:{"raw_min","raw_center","raw_max","deadzone","scale"})if(!axis.value(key).isDouble() || !std::isfinite(axis.value(key).toDouble()))return false;
-        const double lo=axis.value("raw_min").toDouble(),center=axis.value("raw_center").toDouble(),hi=axis.value("raw_max").toDouble();
-        if(!(lo<hi) || center<lo || center>hi || axis.value("deadzone").toDouble()<0)return false;
-        for(const auto &key:{"output_min","output_max","output_deadzone"})if(axis.contains(key) && (!axis.value(key).isDouble() || !std::isfinite(axis.value(key).toDouble())))return false;
+    const auto roles = QMetaEnum::fromType<remote_control::channel::enums::role>();
+    auto validRole = [&](const QJsonValue &value) {
+        return value.isString() && roles.keyToValue(value.toString().toLatin1().constData()) >= 0;
+    };
+    const auto axes = root.value("axes").toArray();
+    const auto buttons = root.value("buttons").toArray();
+    const auto povs = root.value("povs").toArray();
+    if (!root.value("axes").isArray() || !root.value("buttons").isArray() || !root.value("povs").isArray() ||
+        axes.size() > 128 || buttons.size() > 512 || povs.size() > 64) return false;
+
+    // Validate the full profile before replacing the stored calibration.
+    for (const auto &value : axes) {
+        const auto axis = value.toObject();
+        if (!validRole(axis.value("mapped_role")) || !axis.value("invert").isBool()) return false;
+        for (const auto &key : {"raw_min", "raw_max", "output_min", "output_max", "output_deadzone"})
+            if (!axis.value(key).isDouble()) return false;
+        const double deadzone = axis.value("output_deadzone").toDouble();
+        if (axis.value("raw_min").toDouble() >= axis.value("raw_max").toDouble() ||
+            axis.value("output_min").toDouble() > axis.value("output_max").toDouble() ||
+            deadzone < 0 || deadzone > 1) return false;
     }
-    for(const auto value:root.value("buttons").toArray()) {
-        if(!value.isObject())return false;const auto button=value.toObject();
-        for(const auto &key:{"output_min","output_max","cyclic_step","cyclic_initial"})if(button.contains(key) && (!button.value(key).isDouble() || !std::isfinite(button.value(key).toDouble())))return false;
-        if(button.value("mode").toInt()<0 || button.value("mode").toInt()>2)return false;
+    for (const auto &value : buttons) {
+        const auto button = value.toObject();
+        if (!validRole(button.value("role"))) return false;
+        for (const auto &key : {"output_min", "output_max", "cyclic_step", "cyclic_initial"})
+            if (!button.value(key).isDouble()) return false;
+        const int mode = button.value("mode").toInt(-1);
+        if (mode < 0 || mode > 2) return false;
     }
+    for (const auto &value : povs)
+        if (!validRole(value.toObject().value("role"))) return false;
+
     QString group = "Joysticks/" + hardwareKey(hardwareId);
     QSettings s;
     s.beginGroup(group);
@@ -561,78 +537,23 @@ bool QJoysticks::importCalibrationToHardware(const QString &path, const QString 
     s.setValue("hardwareId", hardwareId);
     s.setValue("name", root.value("name").toString());
 
-    // Resolve the meta enum for string validation
-    QMetaEnum metaEnum = QMetaEnum::fromType<remote_control::channel::enums::role>();
-
-    // Helper lambda to strictly enforce string-only validation
-    auto parseJsonRole = [&metaEnum](const QJsonValue &val) -> QString {
-        QString roleStr = val.toString();
-        if(val.isDouble()) {const char *key=metaEnum.valueToKey(val.toInt(-1));if(key)roleStr=QString::fromLatin1(key);}
-        if (roleStr.isEmpty()) return QStringLiteral("UNUSED");
-
-        // Verify the string key maps to a registered runtime enum variant
-        int enumVal = metaEnum.keyToValue(roleStr.toUtf8().constData());
-        if (enumVal == -1) {
-            return QStringLiteral("UNUSED"); 
+    auto writeEntries = [&s](const QString &group, const QJsonArray &entries, QStringList keys) {
+        s.beginGroup(group);
+        for (int i = 0; i < entries.size(); ++i) {
+            s.beginGroup(QString::number(i));
+            const auto entry = entries[i].toObject();
+            for (const auto &key : keys) s.setValue(key, entry.value(key).toVariant());
+            s.endGroup();
         }
-        return roleStr;
+        s.endGroup();
     };
-
-    QJsonArray axesArr = root.value("axes").toArray();
-    s.beginGroup("axes");
-    for (int i = 0; i < axesArr.size(); ++i)
-    {
-        s.beginGroup(QString::number(i));
-        QJsonObject o = axesArr.at(i).toObject();
-        s.setValue("raw_min", o.value("raw_min").toDouble());
-        s.setValue("raw_center", o.value("raw_center").toDouble());
-        s.setValue("raw_max", o.value("raw_max").toDouble());
-        s.setValue("deadzone", o.value("deadzone").toDouble());
-        s.setValue("scale", o.value("scale").toDouble());
-        s.setValue("invert", o.value("invert").toBool());
-        s.setValue("output_min",o.value("output_min").toDouble(1000.0));
-        s.setValue("output_max",o.value("output_max").toDouble(2000.0));
-        s.setValue("output_deadzone",o.value("output_deadzone").toDouble(0.0));
-        s.setValue("updated", o.value("updated").toVariant());
-        s.setValue("version", o.value("version").toInt());
-
-        // Strictly import and store the verified string key name
-        s.setValue("mapped_role", parseJsonRole(o.value("mapped_role")));
-        s.endGroup();
-    }
+    writeEntries("axes", axes, {"raw_min", "raw_max", "invert", "output_min", "output_max",
+                                "output_deadzone", "mapped_role"});
+    writeEntries("buttons", buttons, {"output_min", "output_max", "mode", "cyclic_step", "cyclic_initial", "role"});
+    writeEntries("povs", povs, {"role"});
     s.endGroup();
-
-    QJsonArray btnArr = root.value("buttons").toArray();
-    s.beginGroup("buttons");
-    for (int i = 0; i < btnArr.size(); ++i)
-    {
-        s.beginGroup(QString::number(i));
-        QJsonObject o = btnArr.at(i).toObject();
-        s.setValue("output_min",     o.value("output_min").toDouble(0.0));
-        s.setValue("output_max",     o.value("output_max").toDouble(1.0));
-        s.setValue("mode",           o.value("mode").toInt(0));
-        s.setValue("cyclic_step",    o.value("cyclic_step").toDouble(1.0));
-        s.setValue("cyclic_initial", o.value("cyclic_initial").toDouble(0.0));
-
-        // Strictly import and store the verified string key name
-        s.setValue("role", parseJsonRole(o.value("role")));
-        s.endGroup();
-    }
-    s.endGroup();
-
-    QJsonArray povArr = root.value("povs").toArray();
-    s.beginGroup("povs");
-    for (int i = 0; i < povArr.size(); ++i)
-    {
-        s.beginGroup(QString::number(i));
-        QJsonObject o = povArr.at(i).toObject();
-        s.setValue("role", parseJsonRole(o.value("role")));
-        s.endGroup();
-    }
-    s.endGroup();
-
-    s.endGroup();
-    s.sync();return s.status()==QSettings::NoError;
+    s.sync();
+    return s.status() == QSettings::NoError;
 }
 
 
@@ -660,39 +581,34 @@ QJoystickPOVEvent SDL_Joysticks::getPOVEvent(const SDL_Event *sdl_event)
     event.pov = sdl_event->jhat.hat;
     event.joystick = m_joysticks[sdl_event->jhat.which];
 
-    /* Translate SDL hat enumeration into an angle in degrees (or -1 for neutral) */
-    switch (sdl_event->jhat.value)
+    event.angle = hatAngle(sdl_event->jhat.value);
+    return event;
+}
+
+int SDL_Joysticks::hatAngle(Uint8 value)
+{
+    switch (value)
     {
     case SDL_HAT_RIGHTUP:
-        event.angle = 45;
-        break;
+        return 45;
     case SDL_HAT_RIGHTDOWN:
-        event.angle = 135;
-        break;
+        return 135;
     case SDL_HAT_LEFTDOWN:
-        event.angle = 225;
-        break;
+        return 225;
     case SDL_HAT_LEFTUP:
-        event.angle = 315;
-        break;
+        return 315;
     case SDL_HAT_UP:
-        event.angle = 0;
-        break;
+        return 0;
     case SDL_HAT_RIGHT:
-        event.angle = 90;
-        break;
+        return 90;
     case SDL_HAT_DOWN:
-        event.angle = 180;
-        break;
+        return 180;
     case SDL_HAT_LEFT:
-        event.angle = 270;
-        break;
+        return 270;
     default:
-        event.angle = -1;
-        break;
+        return -1;
     }
 
-    return event;
 }
 
 QJoystickAxisEvent SDL_Joysticks::getAxisEvent(const SDL_Event *sdl_event)
@@ -1098,6 +1014,7 @@ void QJoysticks::resetJoysticks()
 void QJoysticks::addInputDevice(QJoystickDevice *device)
 {
     Q_ASSERT(device);
+    device->id = m_devices.size();
     m_devices.append(device);
 }
 

@@ -41,7 +41,7 @@
 #include <QMutexLocker>
 
 //#include "mavlink_types.h"
-#include "settings.h"
+#include "general/settings.h"
 
 /*
  * Generic Port Class
@@ -69,11 +69,14 @@ public:
 
     // virtual void cleanup(void);
 signals:
+    void commandSent(quint64 connection, uint8_t system, uint8_t component, uint16_t command,
+                     float p1, float p2, float p3);
     void connection_failed(const QString &error, quint64 generation);
+    void bytes_received(const QByteArray &bytes);
     void ready_to_forward_new_data(const QByteArray &new_data);
 
 public slots:
-    virtual bool read_message(void* message, int mavlink_channel_)=0;
+
     virtual int write_message(void* message)=0;
     virtual int write_to_port(QByteArray message)=0;
 

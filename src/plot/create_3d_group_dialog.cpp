@@ -7,6 +7,10 @@
 Create3DGroupDialog::Create3DGroupDialog(const QVector<PlotSignalDef>& availableSignals, QWidget* parent)
     : QDialog(parent), ui(new Ui::Create3DGroupDialog) {
     ui->setupUi(this);
+    ui->label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    ui->label->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    ui->formLayout->setVerticalSpacing(5);
+    ui->verticalLayout->insertStretch(ui->verticalLayout->indexOf(ui->buttonBox), 1);
 
     auto refreshSignals = [this](const QVector<PlotSignalDef>& definitions) {
         for (auto* combo : {ui->cmbXSignal, ui->cmbYSignal, ui->cmbZSignal,

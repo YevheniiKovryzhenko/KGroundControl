@@ -33,11 +33,11 @@
  ****************************************************************************/
 
 #include "kgroundcontrol.h"
+#include "mavlink_communication/parameter_window.h"
 #include "qforeach.h"
 #include "ui_kgroundcontrol.h"
-#include "settings.h"
-#include "relaydialog.h"
-#include "default_ui_config.h"
+#include "general/settings.h"
+#include "general/widget_helpers.h"
 #include "plot/plot_signal_registry.h"
 #include "logging/log_manager.h"
 
@@ -76,6 +76,8 @@
 #include <QProgressBar>
 #include <QFileDialog>
 #include <QSpinBox>
+#include <QScrollBar>
+
 
 // Ensure APP_VERSION is available for update checks
 #ifndef APP_VERSION
@@ -89,9 +91,8 @@ KGroundControl::KGroundControl(QWidget *parent)
     ui->setupUi(this);
     setWindowIcon(QIcon(":/resources/Images/Logo/KGC_Logo.png"));
     
-    // Setup collapsible groups in Settings page
     setupSettingsGroups();
-    
+
     // Set window title with version
     setWindowTitle(QString("KGroundControl v%1").arg(APP_VERSION));
 
@@ -116,17 +117,27 @@ KGroundControl::KGroundControl(QWidget *parent)
 
     settings_mutex_ = new QMutex;
     mavlink_manager_ = new mavlink_manager(this);
+    connect(ui->btn_parameters, &QPushButton::clicked, this, [this] {
+        auto *window = findChild<ParameterWindow *>();
+        if (!window) {
+            window = new ParameterWindow(connection_manager_, mavlink_manager_, this);
+            connect(this, &KGroundControl::about2close, window, &QWidget::close);
+        }
+        window->showNormal();
+        window->raise();
+        window->activateWindow();
+    });
     mavlink_manager_->update_kgroundcontrol_settings(&settings);
     connect(this, &KGroundControl::settings_updated, mavlink_manager_, &mavlink_manager::update_kgroundcontrol_settings);
     connect(mavlink_manager_, &mavlink_manager::get_kgroundcontrol_settings, this, &KGroundControl::get_settings);
     connection_manager_ = new connection_manager(this);
-    connect(mavlink_manager_, &mavlink_manager::report_request, connection_manager_, &connection_manager::write_report_request);
+    connect(mavlink_manager_, &mavlink_manager::connection_name, connection_manager_, &connection_manager::port_name);
     connect(mavlink_manager_, &mavlink_manager::connection_id, connection_manager_, &connection_manager::port_id);
     connect(mavlink_manager_, &mavlink_manager::write_message, connection_manager_, &connection_manager::write_mavlink_msg_2port);
     connect(mavlink_manager_, &mavlink_manager::target_available, connection_manager_, &connection_manager::can_command);
     setup_connection_controls();
     connect(connection_manager_, &connection_manager::connection_info_updated, this,
-            [this](quint64) { update_port_status_txt(); });
+            [this](quint64) { refresh_connection_details(); });
     connect(connection_manager_, &connection_manager::port_renamed, this,
             [this](quint64 id, const QString &oldName, const QString &newName) {
         {
@@ -165,35 +176,14 @@ KGroundControl::KGroundControl(QWidget *parent)
 
     // Provide the connection manager so the backend can wire relay thread
     // write_to_port signals directly to Generic_Port objects as ports appear.
-    remote_control_manager_->setConnectionManager(connection_manager_);
-    connect(remote_control_manager_, &remote_control::manager::armRequest, mavlink_manager_, &mavlink_manager::toggle_arm_state);
+    remote_control_manager_->setConnectionManager(connection_manager_, mavlink_manager_);
     connect(remote_control_manager_, &remote_control::manager::modeRequest, mavlink_manager_, &mavlink_manager::send_mode_command);
-    connect(remote_control_manager_, &remote_control::manager::terminationRequest, mavlink_manager_, &mavlink_manager::terminate_flight);
     connect(mavlink_manager_, &mavlink_manager::source_message, remote_control_manager_, &remote_control::manager::observeVehicle);
-
-    connect(mavlink_manager_, &mavlink_manager::source_endpoints_changed, this, [this]() {
-        const auto ports = connection_manager_->get_names();
-        remote_control_manager_->onPortsUpdated(QStringList(ports.begin(), ports.end()));
-    });
 
     // Seed KGC system ID into remote control manager (and update it whenever settings change).
     // connect(remote_control_manager_, &remote_control::manager::get_kgroundcontrol_settings, this, &KGroundControl::get_settings);
     connect(this, &KGroundControl::settings_updated, remote_control_manager_, &remote_control::manager::update_kgroundcontrol_settings, Qt::DirectConnection);
 
-    // When relay threads are ready, seed them with the current port/sysid/compid
-    // availability so they immediately evaluate connectivity and wire up.
-    connect(remote_control_manager_, &remote_control::manager::relaysReady,
-            this, [this]() {
-                QVector<QString> ports = connection_manager_->get_names();
-                remote_control_manager_->onPortsUpdated(
-                    QStringList(ports.begin(), ports.end()));
-                const auto systems = mavlink_manager_->get_sysids();
-                remote_control_manager_->onSysidsUpdated(systems);
-                for (auto id : systems)
-                    remote_control_manager_->onCompidsUpdated(id, mavlink_manager_->get_compids(id));
-            }, Qt::QueuedConnection);
-
-    // Keep the backend informed of availability changes going forward.
     connect(connection_manager_, &connection_manager::port_names_updated,
             this, [this](const QVector<QString>& ports){
                 {
@@ -205,32 +195,18 @@ KGroundControl::KGroundControl(QWidget *parent)
                         if (ui->list_connections->findItems(port, Qt::MatchExactly).isEmpty()) {
                             auto *item = new QListWidgetItem(port, ui->list_connections);
                             item->setData(Qt::UserRole, connection_manager_->port_id(port));
+                            connection_type type;
+                            if (connection_manager_->get_port_type(port, type))
+                                item->setData(Qt::UserRole + 1, type == UDP ? "UDP" : "Serial");
                         }
+                    if (ui->list_connections->selectedItems().isEmpty() && ui->list_connections->count())
+                        ui->list_connections->setCurrentRow(0);
                 }
                 on_list_connections_itemSelectionChanged();
-                if (remote_control_manager_)
-                    remote_control_manager_->onPortsUpdated(
-                        QStringList(ports.begin(), ports.end()));
-            });
-    connect(mavlink_manager_, &mavlink_manager::sysid_list_changed,
-            this, [this](const QVector<uint8_t>& sysids){
-                if (remote_control_manager_)
-                    remote_control_manager_->onSysidsUpdated(sysids);
-            });
-    connect(mavlink_manager_, &mavlink_manager::compid_list_changed,
-            this, [this](uint8_t sysid,
-                         const QVector<mavlink_enums::mavlink_component_id>& compids){
-                if (remote_control_manager_)
-                    remote_control_manager_->onCompidsUpdated(sysid, compids);
             });
 
     // Initialize Update Manager (safety-critical, non-blocking).
 
-    // debug: show reinstall button state
-#ifdef Q_OS_LINUX
-    qDebug() << "[KGroundControl] btn_reinstall exists:" << (ui->btn_reinstall != nullptr)
-             << "visible:" << ui->btn_reinstall->isVisible();
-#endif
     // The constructor will also ensure the desktop entry exists and matches
     // the current binary, so launches alone are enough to keep the
     // launcher icon up‑to‑date.
@@ -306,11 +282,13 @@ KGroundControl::KGroundControl(QWidget *parent)
                     [manager = mocap_manager_](quint64, const QString &oldName, const QString &newName) {
                         manager->rename_port(oldName, newName);
                     });
-            connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_, &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
+
             connect(mocap_manager_, &mocap_manager::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
             connect(mocap_manager_, &mocap_manager::get_port_pointer, connection_manager_, &connection_manager::get_port, Qt::DirectConnection);
 
+
             connect(mavlink_manager_, &mavlink_manager::sysid_list_changed, mocap_manager_, &mocap_manager::update_relay_sysid_list, Qt::QueuedConnection);
+            connect(mocap_manager_, &mocap_manager::preferred_target, mavlink_manager_, &mavlink_manager::latest_target);
             connect(mocap_manager_, &mocap_manager::get_sysids, mavlink_manager_, &mavlink_manager::get_sysids, Qt::DirectConnection);
 
             connect(mavlink_manager_, &mavlink_manager::compid_list_changed, mocap_manager_, &mocap_manager::update_relay_compids, Qt::QueuedConnection);
@@ -325,13 +303,7 @@ KGroundControl::KGroundControl(QWidget *parent)
         }
     }
 
-    // Start of Commns Pannel configuration:
-
-    // End of Commns Pannel configuration //
-
-    // Start of Add New Connection Pannel:
-    ui->txt_port_name->setMaxLength(30);
-    ui->txt_port_name->setText("Port_1");
+    // New connection defaults
     // Start of Serial submenu configuration:
     QStringList def_baudrates = {\
         QString::number(QSerialPort::BaudRate::Baud1200),\
@@ -382,7 +354,7 @@ KGroundControl::KGroundControl(QWidget *parent)
                                 "No Parity",\
                                 "Even Parity",\
                                 "Odd Parity",\
-                                "SpaceParity",\
+                                "Space Parity",\
                                 "Mark Parity"\
                                 };
     ui->cmbx_parity->clear();
@@ -405,35 +377,16 @@ KGroundControl::KGroundControl(QWidget *parent)
     ui->txt_local_port->setText(QString::number(14551));
     // End of UDP submenu configuration //
 
-    ui->txt_read_rate->setValidator( new QIntValidator(1, 10000000, this) );
-
-    ui->cmbx_priority->addItems(default_ui_config::Priority::keys);
-    ui->cmbx_priority->setCurrentIndex(default_ui_config::Priority::index(default_ui_config::Priority::TimeCriticalPriority));
+    ui->cmbx_priority->addItems(widget_helpers::Priority::keys);
+    ui->cmbx_priority->setCurrentIndex(widget_helpers::Priority::index(QThread::TimeCriticalPriority));
     // End of Add New Connection Pannel //
 
-    // Ensure first column fits labels and middle column expands across key grids
-    if (ui->gridLayout_4) { ui->gridLayout_4->setColumnStretch(0, 0); ui->gridLayout_4->setColumnStretch(1, 1); ui->gridLayout_4->setColumnStretch(2, 0); }
-    if (ui->gridLayout_5) { ui->gridLayout_5->setColumnStretch(0, 0); ui->gridLayout_5->setColumnStretch(1, 1); ui->gridLayout_5->setColumnStretch(2, 0); }
-    if (ui->gridLayout_6) { ui->gridLayout_6->setColumnStretch(0, 0); ui->gridLayout_6->setColumnStretch(1, 1); ui->gridLayout_6->setColumnStretch(2, 0); }
-
-    // Start of Settings Pannel //
-    ui->txt_sysid->setMaxLength(3);
-    ui->txt_sysid->setValidator(new QIntValidator(0, 255, this));
-    ui->txt_sysid->setText(QString::number(settings.sysid));
-
-    QVector<QString> tmp = enum_helpers::get_all_keys_vec<mavlink_enums::mavlink_component_id>();//mavlink_enums::get_QString_all_mavlink_component_id();
-    ui->cmbx_compid->addItems(tmp);
-    // End of Settings Pannel //
-    // Initialize font controls
-    ui->font_combo->setCurrentFont(QFont(settings.font_family));
-    ui->font_size_combo->clear();
-    for (int sz : QFontDatabase::standardSizes()) ui->font_size_combo->addItem(QString::number(sz));
-    int sizeIndex = ui->font_size_combo->findText(QString::number(settings.font_point_size));
-    if (sizeIndex < 0) ui->font_size_combo->addItem(QString::number(settings.font_point_size)), sizeIndex = ui->font_size_combo->count() - 1;
-    ui->font_size_combo->setCurrentIndex(sizeIndex);
-    // Initialize plotting buffer control
-    if (ui->spin_plot_buffer)
-        ui->spin_plot_buffer->setValue(settings.plot_buffer_duration_sec);
+    // Align the shared fields with both transport forms.
+    const auto labelWidth = ui->label_cmbx_host_address->sizeHint().width();
+    for (auto *grid : {ui->portHeader, ui->gridLayout_4, ui->gridLayout_5, ui->gridLayout_6}) {
+        grid->setColumnMinimumWidth(0, labelWidth);
+        grid->setColumnStretch(1, 1);
+    }
 
     ui->stackedWidget_c2t->setCurrentIndex(0);
 
@@ -448,6 +401,12 @@ KGroundControl::KGroundControl(QWidget *parent)
 
     }
     
+    if (mocap_manager_) {
+        connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_,
+                &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
+        mocap_manager_->update_relay_port_list(connection_manager_->get_names());
+    }
+
     // Auto-check for updates on startup (silent, non-intrusive)
     // Only if user has enabled this in settings
     QTimer::singleShot(2000, this, [this]() {
@@ -507,29 +466,7 @@ void KGroundControl::load_settings(void)
     qsettings.endGroup();
 
     settings.load(qsettings);
-    if (vehicle_report_history_limit_) {
-        const QSignalBlocker blocker(vehicle_report_history_limit_);
-        vehicle_report_history_limit_->setValue(settings.vehicle_report_history_limit);
-    }
-    
-    // Restore UI state from settings
-    ui->chk_auto_update->setChecked(settings.check_updates_on_startup);
-    if (logging_enable_checkbox_) {
-        logging_enable_checkbox_->setChecked(settings.mavlink_logging_enabled);
-    }
-    if (log_directory_display_) {
-        const QString log_dir = settings.mavlink_logging_directory.trimmed().isEmpty()
-            ? log_manager::default_log_directory()
-            : settings.mavlink_logging_directory.trimmed();
-        log_directory_display_->setText(log_dir);
-        log_directory_display_->setToolTip(log_dir);
-    }
-#ifdef Q_OS_LINUX
-    ui->chk_auto_install->setChecked(settings.auto_install_on_startup);
-#else
-    // hide on platforms where auto‑install is irrelevant; state is unused.
-    ui->chk_auto_install->setVisible(false);
-#endif
+    populateSettings();
 }
 
 void KGroundControl::save_settings(void)
@@ -561,24 +498,9 @@ void KGroundControl::closeEvent(QCloseEvent *event)
     // save current state of the app:
     save_settings();
 
-    // Stop relay threads BEFORE closing ports so they cannot emit write_to_port
-    // into already-closed sockets (avoids "QIODevice::write: device not open").
-    //
-    // The write_to_port signal uses Qt::QueuedConnection: the relay thread posts
-    // a QMetaCallEvent to the main-thread queue.  Qt does NOT remove already-
-    // posted events when disconnect() is called, so simply disconnecting first
-    // is not sufficient — stale events already in the queue would still fire
-    // after the ports are closed.
-    //
-    // Correct order:
-    //  1. requestStop()+wait() every relay thread — no new events will be queued.
-    //  2. processEvents() — deliver (to still-open ports) any events that were
-    //     queued before the threads stopped.
-    //  3. Disconnect the signals (belt-and-suspenders).
-    //  4. Delete the manager (threads already joined, very fast).
-    //  5. Close ports.
+    // Stop producers first. Closing each port on its I/O thread drains
+    // earlier queued relay writes before the device is closed.
     if (remote_control_manager_) {
-        // Step 1: stop all relay threads
         for (int i = 0; i < remote_control_manager_->relayCount(); ++i) {
             auto *th = remote_control_manager_->relayThread(i);
             if (th) {
@@ -586,9 +508,6 @@ void KGroundControl::closeEvent(QCloseEvent *event)
                 th->wait();
             }
         }
-        // Step 2: flush write_to_port events already in the queue (ports open)
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-        // Step 3: disconnect signals
         for (int i = 0; i < remote_control_manager_->relayCount(); ++i) {
             auto *th = remote_control_manager_->relayThread(i);
             if (!th) continue;
@@ -597,7 +516,6 @@ void KGroundControl::closeEvent(QCloseEvent *event)
                 disconnect(th, &remote_control::JoystickRelayThread::write_to_port,
                            port, &Generic_Port::write_to_port);
         }
-        // Step 4: delete manager (relay threads already joined)
         delete remote_control_manager_;
         remote_control_manager_ = nullptr;
     }
@@ -640,21 +558,47 @@ void KGroundControl::closeEvent(QCloseEvent *event)
 
 void KGroundControl::on_btn_goto_comms_clicked()
 {
-    ui->stackedWidget_main->setCurrentIndex(1);
+    ui->stackedWidget_main->setCurrentWidget(ui->page_communcation_pannel);
+    on_list_connections_itemSelectionChanged();
 }
 
+void KGroundControl::set_connection_editor(bool editing)
+{
+    // Hide the previous actions first so the combined toolbars never
+    // increase the main window's minimum width during the page change.
+    const QList<QWidget *> browseActions{ui->btn_add_comm, ui->btn_remove_comm, ui->btn_c2t_go_back_comms};
+    const QList<QWidget *> editActions{ui->editorTitle, ui->btn_c2t_go_back, ui->btn_c2t_confirm};
+    for (auto *widget : editing ? browseActions : editActions) widget->hide();
+    for (auto *widget : editing ? editActions : browseActions) widget->show();
+    if (editing) ui->connectionPages->setCurrentWidget(ui->page_add_connection);
+    else ui->connectionPages->setCurrentWidget(ui->connectionDetails);
+    ui->list_connections->setEnabled(!editing);
+    if (editing) {
+        ui->emptyConnections->hide();
+        ui->connectionSplitter->show();
+        // A compact main window needs the full width for the address fields.
+        const int editorWidth = ui->page_add_connectionContents->minimumSizeHint().width() + 24;
+        ui->list_connections->setVisible(ui->list_connections->count() &&
+            ui->connectionSplitter->width() >= editorWidth + ui->list_connections->width());
+        ui->page_add_connection->verticalScrollBar()->setValue(0);
+        ui->txt_port_name->setFocus();
+        ui->txt_port_name->selectAll();
+    } else {
+        editing_connection_id_ = 0;
+        ui->list_connections->show();
+        on_list_connections_itemSelectionChanged();
+    }
+}
 
 void KGroundControl::on_btn_c2t_go_back_clicked()
 {
-    ui->stackedWidget_main->setCurrentIndex(1);
+    set_connection_editor(false);
 }
-
 
 void KGroundControl::on_btn_c2t_confirm_clicked()
 {
     generic_thread_settings thread_settings_;
-    thread_settings_.update_rate_hz = ui->txt_read_rate->text().toUInt();
-    default_ui_config::Priority::key2value(ui->cmbx_priority->currentText(),thread_settings_.priority);
+    widget_helpers::Priority::key2value(ui->cmbx_priority->currentText(),thread_settings_.priority);
 
     if (ui->btn_c2t_udp->isChecked()) {
         QHostAddress remote, local;
@@ -679,13 +623,6 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
         QMessageBox::warning(this, "Connection", "Enter a unique connection name without slashes.");
         return;
     }
-    bool rateOk = false;
-    const int rate = ui->txt_read_rate->text().toInt(&rateOk);
-    if (!rateOk || rate < 1 || rate > 10000) {
-        QMessageBox::warning(this, "Connection", "Read rate must be between 1 and 10000 Hz.");
-        return;
-    }
-
     if (ui->btn_c2t_serial->isChecked() == 0) type_ = UDP;
     else type_ = Serial;
 
@@ -750,7 +687,7 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
         QMessageBox::warning(this, "Connection", "Could not save the connection name.");
         return;
     }
-    ui->stackedWidget_main->setCurrentIndex(1);
+    set_connection_editor(false);
     const auto matches = ui->list_connections->findItems(new_port_name, Qt::MatchExactly);
     if (!matches.isEmpty()) ui->list_connections->setCurrentItem(matches.first());
 }
@@ -795,9 +732,7 @@ void KGroundControl::on_btn_host_update_clicked()
     const QString current = ui->cmbx_host_address->currentText();
     ui->cmbx_host_address->clear();
     const QHostAddress &localhost = QHostAddress(QHostAddress::LocalHost);
-    // for (int i = 0; i < ui->list_connections->count(); i++) qDebug() << (emit get_port_settings_QString(ui->list_connections->item(i)->text()));
-    ui->cmbx_host_address->addItem(localhost.toString()); //this somehow corrupts UDP ip !!!
-    // for (int i = 0; i < ui->list_connections->count(); i++) qDebug() << (emit get_port_settings_QString(ui->list_connections->item(i)->text()));
+    ui->cmbx_host_address->addItem(localhost.toString());
     for (const QHostAddress &address: QNetworkInterface::allAddresses())
     {
         if (address.protocol() == QAbstractSocket::IPv4Protocol && address != localhost)
@@ -838,18 +773,18 @@ void KGroundControl::on_btn_add_comm_clicked()
     on_btn_host_update_clicked();
     on_btn_local_update_clicked();
     on_btn_uart_update_clicked();
-    ui->stackedWidget_main->setCurrentIndex(2);
+    ui->editorTitle->setText(tr("New connection"));
     editing_connection_id_ = 0;
-    if (auto *hint = findChild<QLabel *>("udpPresetHint"))
-        hint->setText("Remote is where KGC sends data. Listen is where KGC receives data.");
     for (auto *button : findChildren<QPushButton *>())
         if (button->property("udpPreset").toBool()) button->setEnabled(true);
     ui->txt_port_name->setEnabled(true);
     ui->btn_c2t_serial->setEnabled(true);
     ui->btn_c2t_udp->setEnabled(true);
     ui->btn_c2t_confirm->setText("Create connection");
-    ui->txt_port_name->clear();
-    ui->txt_port_name->setText("Port_" + QString::number(connection_manager_->get_n()));
+    int suffix = connection_manager_->get_n();
+    while (connection_manager_->port_id("Port_" + QString::number(suffix))) ++suffix;
+    ui->txt_port_name->setText("Port_" + QString::number(suffix));
+    set_connection_editor(true);
 }
 
 
@@ -860,7 +795,7 @@ void KGroundControl::on_btn_remove_comm_clicked()
     for (const auto &name : selected)
         if (emit remove_port(name)) emit port_removed(name);
     on_btn_uart_update_clicked();
-    update_port_status_txt();
+    refresh_connection_details();
 }
 
 
@@ -885,13 +820,14 @@ void KGroundControl::on_btn_mavlink_inspector_clicked()
     connect(mavlink_inpector_, &MavlinkInspector::connection_name, connection_manager_, &connection_manager::port_name);
     connect(mavlink_inpector_, &MavlinkInspector::send_mode_command, mavlink_manager_, &mavlink_manager::send_mode_command);
     connect(mavlink_manager_, &mavlink_manager::source_message, mavlink_inpector_, &MavlinkInspector::observe_source_message);
-    connect(mavlink_manager_, &mavlink_manager::source_endpoints_changed, mavlink_inpector_, &MavlinkInspector::on_btn_refresh_port_names_clicked);
+    connect(mavlink_manager_, &mavlink_manager::source_endpoints_changed, mavlink_inpector_, &MavlinkInspector::refresh_connection_target);
     connect(mavlink_inpector_, &MavlinkInspector::toggle_arm_state, mavlink_manager_, &mavlink_manager::toggle_arm_state);
     //connect(mavlink_inpector_, &MavlinkInspector::get_heartbeat, mavlink_manager_, &mavlink_manager::get_heartbeat, Qt::DirectConnection);
 
-    connect(connection_manager_, &connection_manager::port_names_updated, mavlink_inpector_, &MavlinkInspector::on_btn_refresh_port_names_clicked);
+    connect(connection_manager_, &connection_manager::port_names_updated, mavlink_inpector_, &MavlinkInspector::refresh_connection_target);
     connect(mavlink_manager_, &mavlink_manager::sysid_list_changed, mavlink_inpector_, &MavlinkInspector::refresh_sources);
     connect(mavlink_manager_, &mavlink_manager::compid_list_changed, mavlink_inpector_, &MavlinkInspector::refresh_sources);
+    connect(mavlink_inpector_, &MavlinkInspector::preferred_target, mavlink_manager_, &mavlink_manager::latest_target);
     connect(mavlink_inpector_, &MavlinkInspector::get_sysids, mavlink_manager_, &mavlink_manager::get_sysids);
     connect(mavlink_inpector_, &MavlinkInspector::get_compids, mavlink_manager_, &mavlink_manager::get_compids);
     connect(mavlink_inpector_, &MavlinkInspector::get_message_names, mavlink_manager_, &mavlink_manager::get_message_names);
@@ -900,65 +836,14 @@ void KGroundControl::on_btn_mavlink_inspector_clicked()
 }
 
 
-void KGroundControl::on_btn_settings_confirm_clicked()
+void KGroundControl::applySettingsFont()
 {
-    settings_mutex_->lock();
-    settings.sysid = ui->txt_sysid->text().toUInt();
-    int index_ = ui->cmbx_compid->currentIndex();
-    QVector<mavlink_enums::mavlink_component_id> comp_id_list_ = enum_helpers::get_all_vals_vec<mavlink_enums::mavlink_component_id>();
-    settings.compid = comp_id_list_[index_];
-    settings.font_family = ui->font_combo->currentFont().family();
-    settings.font_point_size = ui->font_size_combo->currentText().toInt();
-    if (ui->spin_plot_buffer)
-        settings.plot_buffer_duration_sec = ui->spin_plot_buffer->value();
-    if (vehicle_report_history_limit_) settings.vehicle_report_history_limit = vehicle_report_history_limit_->value();
-    settings.check_updates_on_startup = ui->chk_auto_update->isChecked();
-#ifdef Q_OS_LINUX
-    settings.auto_install_on_startup = ui->chk_auto_install->isChecked();
-#endif
-    if (logging_enable_checkbox_)
-        settings.mavlink_logging_enabled = logging_enable_checkbox_->isChecked();
-    if (log_directory_display_)
-        settings.mavlink_logging_directory = log_directory_display_->text().trimmed();
-    settings_mutex_->unlock();
-
-    // Persist immediately so settings survive even if the app exits unexpectedly.
-    {
-        QSettings qsettings;
-        settings.save(qsettings);
-        qsettings.sync();
+    const QFont font(settings.font_family, settings.font_point_size);
+    qApp->setFont(font);
+    for (auto *window : qApp->topLevelWidgets()) {
+        if (window == this || window->isVisible())
+            updateAllWidgetsFont(window, font);
     }
-
-    log_manager::instance().apply_settings(settings);
-    emit settings_updated(&settings);
-
-    // Apply font live
-    QFont newFont(settings.font_family, settings.font_point_size);
-    qApp->setFont(newFont);
-    
-    // Force complete UI update to reflect font change
-    this->repaint();
-    qApp->processEvents();
-    
-    // Update all widgets in the application recursively
-    updateAllWidgetsFont(this, newFont);
-    
-    // Update any open child windows
-    for (QWidget *widget : qApp->topLevelWidgets()) {
-        if (widget != this && widget->isVisible()) {
-            updateAllWidgetsFont(widget, newFont);
-            widget->repaint();
-        }
-    }
-    
-    // Final process events to ensure all updates are visible
-    qApp->processEvents();
-
-    // Propagate plotting buffer duration to registry
-    PlotSignalRegistry::instance().setBufferDurationSec(settings.plot_buffer_duration_sec);
-
-    on_btn_settings_go_back_clicked();
-    update_port_status_txt();
 }
 
 void KGroundControl::get_settings(kgroundcontrol_settings* settings_out)
@@ -984,45 +869,19 @@ void KGroundControl::on_btn_settings_reset_now_clicked()
     { QSettings s; s.clear(); s.sync(); }
 
     // Reset in-memory app settings to defaults
-    settings = kgroundcontrol_settings{};
-    if (vehicle_report_history_limit_) {
-        const QSignalBlocker blocker(vehicle_report_history_limit_);
-        vehicle_report_history_limit_->setValue(settings.vehicle_report_history_limit);
+    {
+        QMutexLocker locker(settings_mutex_);
+        settings = kgroundcontrol_settings{};
+        settings.mavlink_logging_directory = log_manager::default_log_directory();
     }
-    settings.mavlink_logging_directory = log_manager::default_log_directory();
     log_manager::instance().apply_settings(settings);
     emit settings_updated(&settings);
 
     // Apply font and buffer defaults
-    QFont defFont(settings.font_family, settings.font_point_size);
-    qApp->setFont(defFont);
-    updateAllWidgetsFont(this, defFont);
-    if (ui->spin_plot_buffer)
-        ui->spin_plot_buffer->setValue(settings.plot_buffer_duration_sec);
+    applySettingsFont();
     PlotSignalRegistry::instance().setBufferDurationSec(settings.plot_buffer_duration_sec);
-
-    // Reset UI widgets in Settings page
-    ui->txt_sysid->setText(QString::number(settings.sysid));
-    {
-        QString compKey = enum_helpers::value2key(settings.compid);
-        int compIdx = ui->cmbx_compid->findText(compKey);
-        if (compIdx >= 0) ui->cmbx_compid->setCurrentIndex(compIdx);
-    }
-    ui->font_combo->setCurrentFont(QFont(settings.font_family));
-    {
-        int sizeIdx = ui->font_size_combo->findText(QString::number(settings.font_point_size));
-        if (sizeIdx >= 0) ui->font_size_combo->setCurrentIndex(sizeIdx);
-    }
-    if (ui->settings_hard_reset_on_exit) ui->settings_hard_reset_on_exit->setChecked(false);
-    if (logging_enable_checkbox_) logging_enable_checkbox_->setChecked(settings.mavlink_logging_enabled);
-    if (log_directory_display_) {
-        log_directory_display_->setText(settings.mavlink_logging_directory);
-        log_directory_display_->setToolTip(settings.mavlink_logging_directory);
-    }
-    ui->chk_auto_update->setChecked(settings.check_updates_on_startup);
-#ifdef Q_OS_LINUX
-    ui->chk_auto_install->setChecked(settings.auto_install_on_startup);
-#endif
+    ui->settings_hard_reset_on_exit->setChecked(false);
+    populateSettings();
 
     QMessageBox::information(this, "Reset Complete", "All settings cleared. Defaults are now active.");
 }
@@ -1036,37 +895,36 @@ void KGroundControl::on_btn_settings_go_back_clicked()
 
 void KGroundControl::on_btn_settings_clicked()
 {
-    ui->stackedWidget_main->setCurrentIndex(3);
-    ui->txt_sysid->setText(QString::number(settings.sysid));
-    QString current_comp_id_ = enum_helpers::value2key(settings.compid);
-    QVector<QString> comp_id_list_ = enum_helpers::get_all_keys_vec<mavlink_enums::mavlink_component_id>();
-    for (int i = 0; i < comp_id_list_.size(); i++)
-    {
-        if (current_comp_id_ == comp_id_list_[i])
-        {
-            ui->cmbx_compid->setCurrentIndex(i);
-            break;
-        }
-    }
-
-    // Sync font controls with current settings
-    ui->font_combo->setCurrentFont(QFont(settings.font_family));
-    int idx = ui->font_size_combo->findText(QString::number(settings.font_point_size));
-    if (idx >= 0) ui->font_size_combo->setCurrentIndex(idx);
-
-    if (logging_enable_checkbox_) {
-        logging_enable_checkbox_->setChecked(settings.mavlink_logging_enabled);
-    }
-    if (log_directory_display_) {
-        const QString log_dir = settings.mavlink_logging_directory.trimmed().isEmpty()
-            ? log_manager::default_log_directory()
-            : settings.mavlink_logging_directory.trimmed();
-        log_directory_display_->setText(log_dir);
-        log_directory_display_->setToolTip(log_dir);
-    }
-
+    populateSettings();
+    ui->stackedWidget_main->setCurrentWidget(ui->page_settings);
 }
 
+void KGroundControl::populateSettings()
+{
+    // Loading values is not a user edit. In particular, never trim history
+    // or change the local MAVLink identity while populating these controls.
+    const QSignalBlocker systemBlocker(ui->txt_sysid);
+    const QSignalBlocker bufferBlocker(ui->spin_plot_buffer);
+    const QSignalBlocker historyBlocker(ui->vehicleReportHistoryLimit);
+    ui->vehicleReportHistoryLimit->setValue(settings.vehicle_report_history_limit);
+    ui->spin_plot_buffer->setValue(settings.plot_buffer_duration_sec);
+    ui->txt_sysid->setValue(settings.sysid);
+    ui->cmbx_compid->setCurrentText(enum_helpers::value2key(settings.compid));
+    ui->font_combo->setCurrentFont(QFont(settings.font_family));
+    const auto size = QString::number(settings.font_point_size);
+    if (ui->font_size_combo->findText(size) < 0)
+        ui->font_size_combo->addItem(size);
+    ui->font_size_combo->setCurrentText(size);
+
+    ui->autoFetchParameters->setChecked(settings.auto_fetch_parameters);
+    ui->chk_auto_update->setChecked(settings.check_updates_on_startup);
+    ui->chk_auto_install->setChecked(settings.auto_install_on_startup);
+    ui->enableLogging->setChecked(settings.mavlink_logging_enabled);
+    const auto directory = settings.mavlink_logging_directory.trimmed().isEmpty()
+        ? log_manager::default_log_directory() : settings.mavlink_logging_directory;
+    ui->logDirectory->setText(directory);
+    ui->logDirectory->setToolTip(directory);
+}
 
 void KGroundControl::on_checkBox_emit_system_heartbeat_toggled(bool checked)
 {
@@ -1076,106 +934,150 @@ void KGroundControl::on_checkBox_emit_system_heartbeat_toggled(bool checked)
         emit switch_emit_heartbeat(item->text(), checked);
     }
 
-    update_port_status_txt();
+    refresh_connection_details();
 }
 
 
 void KGroundControl::on_list_connections_itemSelectionChanged()
 {
-    QList<QListWidgetItem*> items = ui->list_connections->selectedItems();
-    ui->txt_port_info->clear();
-    if (items.size() == 1)
-    {
-        ui->groupBox_connection_ctrl->setEnabled(true);
-        const QSignalBlocker blocker(ui->checkBox_emit_system_heartbeat);
-        ui->checkBox_emit_system_heartbeat->setChecked(emit is_heartbeat_emited(items[0]->text()));
+    auto *list = ui->list_connections;
+    const QSignalBlocker blocker(list);
+    for (int i = 0; i < list->count(); ++i) {
+        auto *item = list->item(i);
+        item->setCheckState(connection_manager_->is_enabled(item->text()) ? Qt::Checked : Qt::Unchecked);
+        item->setToolTip(tr("%1\nCheck to open, uncheck to close. Double-click to edit.").arg(item->text()));
     }
-    else
-    {
-        ui->groupBox_connection_ctrl->setEnabled(false);
+    const auto selected = list->selectedItems();
+    const bool hasPort = !selected.isEmpty();
+    if (ui->connectionPages->currentWidget() == ui->connectionDetails) {
+        ui->emptyConnections->setVisible(!list->count());
+        ui->connectionSplitter->setVisible(list->count());
     }
-
-    for (int i = 0; i < ui->list_connections->count(); ++i) {
-        auto *item = ui->list_connections->item(i);
-        const QSignalBlocker blocker(ui->list_connections);
-        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        const bool enabled = connection_manager_->is_enabled(item->text());
-        item->setCheckState(enabled ? Qt::Checked : Qt::Unchecked);
-
-        item->setToolTip("Check to enable, uncheck to disable. Double-click to edit.");
+    ui->btn_remove_comm->setEnabled(hasPort);
+    ui->connectionDetails->setEnabled(hasPort);
+    if (hasPort) {
+        const QSignalBlocker heartbeat(ui->checkBox_emit_system_heartbeat);
+        ui->checkBox_emit_system_heartbeat->setChecked(emit is_heartbeat_emited(selected.first()->text()));
     }
-    update_port_status_txt();
-    // if (items.size() == 1) ui->txt_port_info->setText(emit get_port_settings_QString(items[0]->text()));
-    // else if (items.size() > 1)
-    // {
-    //     foreach (QListWidgetItem* item, items) ui->txt_port_info->append(emit get_port_settings_QString(item->text()));
-    // }
+    refresh_connection_details();
 }
 
-void KGroundControl::update_port_status_txt(void)
+void KGroundControl::refresh_connection_details()
 {
-    const auto items = ui->list_connections->selectedItems();
-    ui->txt_port_info->clear();
-    for (auto *item : items) {
-        const QString name = item->text();
-        Generic_Port *port = nullptr;
-        connection_manager_->get_port(name, &port);
-        const QString error = port ? port->property("lastError").toString() : QString();
-        QString details = "<h3>" + name.toHtmlEscaped() + "</h3>";
-        if (!error.isEmpty()) details += "<p>" + error.toHtmlEscaped() + "</p>";
-        const auto field = [](const QString &label, const QString &value) {
-            return "<tr><td style='padding:0 16px 0 0'>" + label +
-                "</td><td style='padding:0'>" + value.toHtmlEscaped() + "</td></tr>";
+    refresh_relay_targets();
+    auto *form = ui->portFacts;
+    while (form->rowCount()) form->removeRow(0);
+    ui->portError->hide();
+    const auto selected = ui->list_connections->selectedItems();
+    if (selected.isEmpty()) return;
+    const auto name = selected.first()->text();
+    Generic_Port *port = nullptr;
+    if (!connection_manager_->get_port(name, &port) || !port) return;
+    const auto error = port->property("lastError").toString();
+    ui->portError->setText(error);
+    ui->portError->setVisible(!error.isEmpty());
+
+    const auto field = [form](const QString &label, const QString &value) {
+        auto *text = new QLabel;
+        text->setTextFormat(Qt::PlainText);
+        text->setText(value);
+        text->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        text->setWordWrap(true);
+        form->addRow(label, text);
+    };
+    connection_type type;
+    if (connection_manager_->get_port_type(name, type) && type == UDP) {
+        udp_settings settings;
+        connection_manager_->get_port_settings(name, &settings);
+        const QString bound = connection_manager_->is_enabled(name)
+            ? port->property("boundAddress").toString() : QString();
+        const QString listenAddress = bound.isEmpty() ? settings.local_address.get_QString() : bound;
+        field("Listen", listenAddress + ":" + QString::number(settings.local_port));
+        field("Remote", settings.host_address.get_QString() + ":" + QString::number(settings.host_port));
+    } else {
+        serial_settings settings;
+        connection_manager_->get_port_settings(name, &settings);
+        field("Device", settings.uart_name);
+        field("Baud rate", QString::number(settings.baudrate));
+        field("Data bits", QString::number(settings.DataBits));
+        const QMap<QSerialPort::Parity, QString> parityNames{
+            {QSerialPort::NoParity, "None"}, {QSerialPort::EvenParity, "Even"},
+            {QSerialPort::OddParity, "Odd"}, {QSerialPort::SpaceParity, "Space"},
+            {QSerialPort::MarkParity, "Mark"}
         };
-        details += "<table cellspacing='0' cellpadding='0'>";
-        details += field("Enabled", connection_manager_->is_enabled(name) ? "Yes" : "No");
-        details += field("Emit heartbeat", connection_manager_->is_heartbeat_emited(name) ? "Yes" : "No");
-        connection_type type;
-        if (connection_manager_->get_port_type(name, type) && type == UDP) {
-            udp_settings settings;
-            connection_manager_->get_port_settings(name, &settings);
-            details += field("Transport", "UDP");
-            const QString bound = port && connection_manager_->is_enabled(name)
-                ? port->property("boundAddress").toString() : QString();
-            const QString listenAddress = bound.isEmpty() ? settings.local_address.get_QString() : bound;
-            details += field("Listen", listenAddress + ":" + QString::number(settings.local_port));
-            details += field("Remote", settings.host_address.get_QString() + ":" + QString::number(settings.host_port));
-        } else {
-            serial_settings settings;
-            connection_manager_->get_port_settings(name, &settings);
-            details += field("Transport", "Serial");
-            details += field("Device", settings.uart_name);
-            details += field("Baud rate", QString::number(settings.baudrate));
-            details += field("Data bits", QString::number(settings.DataBits));
-            const QMap<QSerialPort::Parity, QString> parityNames{
-                {QSerialPort::NoParity, "None"}, {QSerialPort::EvenParity, "Even"},
-                {QSerialPort::OddParity, "Odd"}, {QSerialPort::SpaceParity, "Space"},
-                {QSerialPort::MarkParity, "Mark"}
-            };
-            details += field("Parity", parityNames.value(settings.Parity, "Unknown"));
-            details += field("Stop bits", settings.StopBits == QSerialPort::OneAndHalfStop
-                ? "1.5" : QString::number(settings.StopBits));
-            const QMap<QSerialPort::FlowControl, QString> flowNames{
-                {QSerialPort::NoFlowControl, "None"}, {QSerialPort::HardwareControl, "Hardware"},
-                {QSerialPort::SoftwareControl, "Software"}
-            };
-            details += field("Flow control", flowNames.value(settings.FlowControl, "Unknown"));
-        }
-        QSettings saved;
-        saved.beginGroup("connection_manager");
-        saved.beginGroup(name);
-        generic_thread_settings thread;
-        thread.load(saved);
-        details += field("Processing rate", QString::number(thread.update_rate_hz) + " Hz");
-        details += field("Priority", default_ui_config::Priority::value2key(thread.priority));
-        QVector<QString> targets;
-        connection_manager_->get_routing(name, targets);
-        QStringList relayNames;
-        for (const QString &target : targets) relayNames.append(target);
-        details += field("Relay targets", relayNames.isEmpty() ? "None" : relayNames.join(", "));
-        details += "</table>";
-        ui->txt_port_info->append(details);
+        field("Parity", parityNames.value(settings.Parity, "Unknown"));
+        field("Stop bits", settings.StopBits == QSerialPort::OneAndHalfStop
+            ? "1.5" : QString::number(settings.StopBits));
+        const QMap<QSerialPort::FlowControl, QString> flowNames{
+            {QSerialPort::NoFlowControl, "None"}, {QSerialPort::HardwareControl, "Hardware"},
+            {QSerialPort::SoftwareControl, "Software"}
+        };
+        field("Flow control", flowNames.value(settings.FlowControl, "Unknown"));
     }
+    QSettings saved;
+    saved.beginGroup("connection_manager");
+    saved.beginGroup(name);
+    generic_thread_settings thread;
+    thread.load(saved);
+    field("Priority", widget_helpers::Priority::value2key(thread.priority));
+}
+
+bool KGroundControl::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::Resize && watched == ui->connectionDetails) {
+        auto *splitter = ui->connectionDetails;
+        const auto direction = splitter->width() >= 54 * fontMetrics().averageCharWidth()
+            ? Qt::Horizontal : Qt::Vertical;
+        if (splitter->orientation() != direction) {
+            splitter->setOrientation(direction);
+            splitter->setSizes({300, 220});
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+void KGroundControl::refresh_relay_targets()
+{
+    auto *list = ui->relayTargets;
+    const QSignalBlocker blocker(list);
+    const auto selected = ui->list_connections->selectedItems();
+    const auto source = selected.isEmpty() ? QString() : selected.first()->text();
+    QVector<QString> routes;
+    int row = 0;
+    if (connection_manager_->get_routing(source, routes)) {
+        for (const auto &name : connection_manager_->get_names()) {
+            if (name == source) continue;
+            // Keep the same item during synchronous route notifications.
+            auto *item = list->item(row++);
+            if (!item) item = new QListWidgetItem(list);
+            item->setText(name);
+            item->setData(Qt::UserRole, connection_manager_->port_id(name));
+            item->setCheckState(routes.contains(name) ? Qt::Checked : Qt::Unchecked);
+            item->setToolTip(tr("Forward incoming data from %1 to %2").arg(source, name));
+        }
+    }
+    while (list->count() > row) delete list->takeItem(row);
+    list->setVisible(row > 0);
+    ui->noRelayTargets->setVisible(row == 0);
+}
+
+void KGroundControl::apply_relay_target(QListWidgetItem *item)
+{
+    const auto selected = ui->list_connections->selectedItems();
+    if (selected.isEmpty()) return;
+    const auto source = selected.first()->text();
+    const auto target = connection_manager_->port_name(item->data(Qt::UserRole).toULongLong());
+    QVector<QString> routes;
+    if (target.isEmpty() || target == source || !connection_manager_->get_routing(source, routes)) {
+        refresh_relay_targets();
+        return;
+    }
+    const bool relay = item->checkState() == Qt::Checked;
+    if (routes.contains(target) == relay) return;
+    if (relay) routes.append(target);
+    else routes.removeAll(target);
+    if (!connection_manager_->update_routing(source, routes)) refresh_relay_targets();
 }
 
 void KGroundControl::setup_connection_controls()
@@ -1185,22 +1087,28 @@ void KGroundControl::setup_connection_controls()
     ui->cmbx_host_address->setEditable(true);
     ui->cmbx_local_address->setEditable(true);
     ui->txt_port_name->setMaxLength(64);
-    auto *edit = new QPushButton("Edit connection", this);
-    ui->verticalLayout_5->insertWidget(0, edit);
-    ui->verticalLayout_5->removeWidget(ui->checkBox_emit_system_heartbeat);
-    ui->verticalLayout_5->addWidget(ui->checkBox_emit_system_heartbeat);
-    connect(edit, &QPushButton::clicked, this, &KGroundControl::edit_connection);
-    connect(ui->list_connections, &QListWidget::itemDoubleClicked, this,
-            [this]() { edit_connection(); });
+    auto *list = ui->list_connections;
+    list->setMinimumWidth(140);
+    widget_helpers::installConnectionRows(list);
+    ui->connectionDetails->installEventFilter(this);
+    ui->connectionDetails->setSizes({300, 220});
+    widget_helpers::installConnectionRows(ui->relayTargets, false);
+    connect(ui->relayTargets, &QListWidget::itemChanged, this, &KGroundControl::apply_relay_target);
+    ui->connectionSplitter->setStretchFactor(1, 1);
+    ui->connectionSplitter->setSizes({185, 330});
+    set_connection_editor(false);
+    connect(list, &QListWidget::itemDoubleClicked, this, &KGroundControl::edit_connection);
     connect(ui->list_connections, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
-        connection_manager_->set_enabled(connection_manager_->port_name(item->data(Qt::UserRole).toULongLong()), item->checkState() == Qt::Checked);
+        const auto name = connection_manager_->port_name(item->data(Qt::UserRole).toULongLong());
+        const bool requested = item->checkState() == Qt::Checked;
+        if (!name.isEmpty() && requested != connection_manager_->is_enabled(name))
+            connection_manager_->set_enabled(name, requested);
     });
     auto *presets = new QHBoxLayout;
     auto *hint = new QLabel("Remote is where KGC sends data. Listen is where KGC receives data.", this);
-    hint->setObjectName("udpPresetHint");
     hint->setWordWrap(true);
-    ui->verticalLayout_4->insertLayout(0, presets);
-    ui->verticalLayout_4->insertWidget(1, hint);
+    ui->udpLayout->insertLayout(0, presets);
+    ui->udpLayout->insertWidget(1, hint);
     const auto preset = [this, presets](const QString &title, int remotePort, int localPort, bool wsl) {
         auto *button = new QPushButton(title, this);
         button->setProperty("udpPreset", true);
@@ -1258,6 +1166,7 @@ void KGroundControl::edit_connection()
     connection_type type;
     if (!connection_manager_->get_port_type(name, type)) return;
     on_btn_add_comm_clicked();
+    ui->editorTitle->setText(tr("Edit connection"));
     editing_connection_id_ = connection_manager_->port_id(name);
     ui->txt_port_name->setText(name);
     ui->txt_port_name->setEnabled(true);
@@ -1294,8 +1203,7 @@ void KGroundControl::edit_connection()
     saved.beginGroup(name);
     generic_thread_settings thread;
     thread.load(saved);
-    ui->txt_read_rate->setText(QString::number(thread.update_rate_hz));
-    ui->cmbx_priority->setCurrentText(default_ui_config::Priority::value2key(thread.priority));
+    ui->cmbx_priority->setCurrentText(widget_helpers::Priority::value2key(thread.priority));
 }
 
 void KGroundControl::updateAllWidgetsFont(QWidget* parent, const QFont& font)
@@ -1314,134 +1222,95 @@ void KGroundControl::updateAllWidgetsFont(QWidget* parent, const QFont& font)
 
 void KGroundControl::setupSettingsGroups()
 {
-    // Create layout for General group
-    QGridLayout* generalLayout = new QGridLayout();
-    generalLayout->addWidget(ui->chk_auto_update, 0, 0);
-    ui->btn_check_updates->setMinimumWidth(150);  // Ensure button fits text
-    generalLayout->addWidget(ui->btn_check_updates, 0, 1);
+    auto *groups = ui->settingsGroups;
+    groups->setMouseTracking(true);
+    groups->setStyleSheet(
+        "QListWidget::item { padding: 11px 8px; background: palette(button); color: palette(button-text); }"
+        "QListWidget::item:hover:!selected { background: palette(midlight); }"
+        "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }");
+    for (int row = 0; row < groups->count(); ++row) {
+        auto *item = groups->item(row);
+        item->setTextAlignment(Qt::AlignCenter);
+        item->setToolTip(item->text());
+    }
+    connect(groups, &QListWidget::currentRowChanged, ui->settingsPages, &QStackedWidget::setCurrentIndex);
+    groups->setCurrentRow(0);
+    ui->settingsSplitter->setStretchFactor(1, 1);
+    ui->settingsSplitter->setSizes({170, 345});
 
-    // new auto‑install checkbox sits directly below the auto‑update option
-#ifdef Q_OS_LINUX
-    generalLayout->addWidget(ui->chk_auto_install, 1, 0);
-    ui->btn_reinstall->setMinimumWidth(150);  // same width as update button
-    generalLayout->addWidget(ui->btn_reinstall, 1, 1);
+#ifndef Q_OS_LINUX
+    ui->chk_auto_install->hide();
+    ui->btn_reinstall->hide();
 #endif
+    ui->cmbx_compid->addItems(enum_helpers::get_all_keys_list<mavlink_enums::mavlink_component_id>());
+    for (int size : QFontDatabase::standardSizes())
+        ui->font_size_combo->addItem(QString::number(size));
 
-    generalLayout->addWidget(ui->settings_hard_reset_on_exit, 2, 0);
-    generalLayout->addWidget(ui->btn_settings_reset_now, 2, 1);
-    generalLayout->setColumnStretch(0, 1);
-    generalLayout->setColumnStretch(1, 0);
-    ui->group_general->setTitle("General");
-    ui->group_general->setContentLayout(generalLayout);
-
-    // Create layout for Logging group
-    QGridLayout* loggingLayout = new QGridLayout();
-    QLabel* log_dir_label = new QLabel("Log directory:", this);
-    log_directory_change_button_ = new QPushButton("Change...", this);
-    log_directory_change_button_->setMinimumWidth(150);
-
-    log_directory_display_ = new QLineEdit(this);
-    log_directory_display_->setReadOnly(true);
-    log_directory_display_->setPlaceholderText("No directory selected");
-
-    logging_enable_checkbox_ = new QCheckBox("Enable MAVLink traffic logging", this);
-
-    loggingLayout->addWidget(log_dir_label, 0, 0);
-    loggingLayout->addWidget(log_directory_change_button_, 0, 1, Qt::AlignRight);
-    loggingLayout->addWidget(log_directory_display_, 1, 0, 1, 2);
-    loggingLayout->addWidget(logging_enable_checkbox_, 2, 0, 1, 2);
-    loggingLayout->setColumnStretch(0, 1);
-    loggingLayout->setColumnStretch(1, 0);
-    ui->group_logging->setTitle("Logging");
-    ui->group_logging->setContentLayout(loggingLayout);
-    ui->group_logging->setCollapsed(true);
-
-    connect(log_directory_change_button_, &QPushButton::clicked, this, [this]() {
-        if (!log_directory_display_) return;
-
-        const QString current_dir = log_directory_display_->text().trimmed().isEmpty()
-            ? log_manager::default_log_directory()
-            : log_directory_display_->text().trimmed();
-
-        const QString selected_dir = QFileDialog::getExistingDirectory(
-            this,
-            "Select log directory",
-            current_dir,
-            QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
-
-        if (!selected_dir.isEmpty()) {
-            log_directory_display_->setText(selected_dir);
-            log_directory_display_->setToolTip(selected_dir);
-
-            settings_mutex_->lock();
-            settings.mavlink_logging_directory = selected_dir;
-            settings_mutex_->unlock();
+    // Save just the edited value in memory, then persist the settings snapshot.
+    // Release the lock before notifying any worker that may read the settings.
+    const auto save = [this](auto member, const auto &value) {
+        {
+            QMutexLocker locker(settings_mutex_);
+            if (settings.*member == value) return false;
+            settings.*member = value;
         }
+        QSettings storage;
+        settings.save(storage);
+        return true;
+    };
+    using Settings = kgroundcontrol_settings;
+    connect(ui->chk_auto_update, &QCheckBox::clicked, this, [save](bool checked) {
+        save(&Settings::check_updates_on_startup, checked);
     });
-    
-    // Create layout for User Interface group
-    QGridLayout* uiLayout = new QGridLayout();
-    QLabel* fontLabel = new QLabel("Font:");
-    QLabel* fontSizeLabel = new QLabel("Font Size:");
-    QLabel* plotBufferLabel = new QLabel("Plot Buffer Size:");
-    uiLayout->addWidget(fontLabel, 0, 0);
-    uiLayout->addWidget(ui->font_combo, 0, 1);
-    uiLayout->addWidget(fontSizeLabel, 1, 0);
-    uiLayout->addWidget(ui->font_size_combo, 1, 1);
-    uiLayout->addWidget(plotBufferLabel, 2, 0);
-    uiLayout->addWidget(ui->spin_plot_buffer, 2, 1);
-    vehicle_report_history_limit_ = new QSpinBox(this);
-    vehicle_report_history_limit_->setObjectName("vehicleReportHistoryLimit");
-    vehicle_report_history_limit_->setRange(1, 10000);
-    vehicle_report_history_limit_->setValue(settings.vehicle_report_history_limit);
-    vehicle_report_history_limit_->setToolTip("Maximum vehicle reports retained for this session across all vehicles and inspector windows. Oldest reports are removed first.");
-    uiLayout->addWidget(new QLabel("Vehicle Report History Limit:"), 3, 0);
-    uiLayout->addWidget(vehicle_report_history_limit_, 3, 1);
-    connect(vehicle_report_history_limit_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int limit) {
-        { QMutexLocker locker(settings_mutex_); settings.vehicle_report_history_limit = limit; }
-        if (mavlink_manager_) mavlink_manager_->report_store()->configure(limit, settings.sysid, settings.compid);
-        QSettings saved; saved.setValue("kgroundcontrol/vehicle_report_history_limit", limit);
+    connect(ui->chk_auto_install, &QCheckBox::clicked, this, [save](bool checked) {
+        save(&Settings::auto_install_on_startup, checked);
     });
-    uiLayout->setColumnStretch(0, 0);
-    uiLayout->setColumnStretch(1, 1);
-    ui->group_user_interface->setTitle("User Interface");
-    ui->group_user_interface->setContentLayout(uiLayout);
-    ui->group_user_interface->setCollapsed(true);  // Start collapsed
-    
-    // Create layout for Communication group
-    QGridLayout* commLayout = new QGridLayout();
-    QLabel* sysidLabel = new QLabel("System ID:");
-    QLabel* compidLabel = new QLabel("Component ID:");
-    commLayout->addWidget(sysidLabel, 0, 0);
-    commLayout->addWidget(ui->txt_sysid, 0, 1);
-    commLayout->addWidget(compidLabel, 1, 0);
-    commLayout->addWidget(ui->cmbx_compid, 1, 1);
-    commLayout->setColumnStretch(0, 0);
-    commLayout->setColumnStretch(1, 1);
-    ui->group_communication->setTitle("Communication");
-    ui->group_communication->setContentLayout(commLayout);
-    ui->group_communication->setCollapsed(true);  // Start collapsed
-    
-    // Show all widgets now that they're in groups (except progress widget which stays hidden)
-    ui->txt_sysid->setVisible(true);
-    ui->cmbx_compid->setVisible(true);
-    ui->font_combo->setVisible(true);
-    ui->font_size_combo->setVisible(true);
-    ui->spin_plot_buffer->setVisible(true);
-    ui->settings_hard_reset_on_exit->setVisible(true);
-    ui->btn_settings_reset_now->setVisible(true);
-    ui->chk_auto_update->setVisible(true);
-    if (logging_enable_checkbox_) logging_enable_checkbox_->setVisible(true);
-    if (log_directory_display_) log_directory_display_->setVisible(true);
-    if (log_directory_change_button_) log_directory_change_button_->setVisible(true);
-#ifdef Q_OS_LINUX
-    ui->chk_auto_install->setVisible(true);
-    ui->btn_reinstall->setVisible(true);
-#else
-    ui->chk_auto_install->setVisible(false);
-    ui->btn_reinstall->setVisible(false);
-#endif
-    ui->btn_check_updates->setVisible(true);
+    connect(ui->autoFetchParameters, &QCheckBox::clicked, this, [this, save](bool checked) {
+        if (save(&Settings::auto_fetch_parameters, checked))
+            mavlink_manager_->update_kgroundcontrol_settings(&settings);
+    });
+
+    connect(ui->enableLogging, &QCheckBox::clicked, this, [this, save](bool checked) {
+        if (save(&Settings::mavlink_logging_enabled, checked))
+            log_manager::instance().apply_settings(settings);
+    });
+    connect(ui->changeLogDirectory, &QPushButton::clicked, this, [this, save] {
+        const auto directory = QFileDialog::getExistingDirectory(
+            this, tr("Select log directory"), ui->logDirectory->text(),
+            QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+        if (directory.isEmpty()) return;
+        ui->logDirectory->setText(directory);
+        ui->logDirectory->setToolTip(directory);
+        if (save(&Settings::mavlink_logging_directory, directory))
+            log_manager::instance().apply_settings(settings);
+    });
+
+    connect(ui->font_combo, &QComboBox::activated, this, [this, save] {
+        if (save(&Settings::font_family, ui->font_combo->currentFont().family()))
+            applySettingsFont();
+    });
+    connect(ui->font_size_combo, &QComboBox::activated, this, [this, save] {
+        if (save(&Settings::font_point_size, ui->font_size_combo->currentText().toInt()))
+            applySettingsFont();
+    });
+    connect(ui->spin_plot_buffer, &QDoubleSpinBox::valueChanged, this, [save](double seconds) {
+        if (save(&Settings::plot_buffer_duration_sec, seconds))
+            PlotSignalRegistry::instance().setBufferDurationSec(seconds);
+    });
+    connect(ui->vehicleReportHistoryLimit, &QSpinBox::valueChanged, this, [this, save](int limit) {
+        if (save(&Settings::vehicle_report_history_limit, limit))
+            mavlink_manager_->update_kgroundcontrol_settings(&settings);
+    });
+
+    connect(ui->txt_sysid, &QSpinBox::valueChanged, this, [this, save](int id) {
+        if (save(&Settings::sysid, static_cast<uint8_t>(id)))
+            emit settings_updated(&settings);
+    });
+    connect(ui->cmbx_compid, &QComboBox::activated, this, [this, save](int index) {
+        const auto ids = enum_helpers::get_all_vals_list<mavlink_enums::mavlink_component_id>();
+        if (index >= 0 && index < ids.size() && save(&Settings::compid, ids[index]))
+            emit settings_updated(&settings);
+    });
 }
 
 void KGroundControl::mocap_closed(void)
@@ -1488,8 +1357,10 @@ void KGroundControl::on_btn_mocap_clicked()
             connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_, &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
     connect(mocap_manager_, &mocap_manager::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
     connect(mocap_manager_, &mocap_manager::get_port_pointer, connection_manager_, &connection_manager::get_port, Qt::DirectConnection);
+    mocap_manager_->update_relay_port_list(connection_manager_->get_names());
 
     connect(mavlink_manager_, &mavlink_manager::sysid_list_changed, mocap_manager_, &mocap_manager::update_relay_sysid_list, Qt::QueuedConnection);
+    connect(mocap_manager_, &mocap_manager::preferred_target, mavlink_manager_, &mavlink_manager::latest_target);
     connect(mocap_manager_, &mocap_manager::get_sysids, mavlink_manager_, &mavlink_manager::get_sysids, Qt::DirectConnection);
 
     connect(mavlink_manager_, &mavlink_manager::compid_list_changed, mocap_manager_, &mocap_manager::update_relay_compids, Qt::QueuedConnection);
@@ -1502,74 +1373,12 @@ void KGroundControl::on_btn_mocap_clicked()
 }
 
 
-void KGroundControl::on_btn_relay_clicked()
-{
-    QStringList selected;
-    for (auto *item : ui->list_connections->selectedItems()) selected.append(item->text());
-    for (const auto &source : selected)
-    {
-        if (!connection_manager_->get_names().contains(source)) continue;
-        QVector<QString> available_port_names;
-        for (int i = 0; i < ui->list_connections->count(); i++)
-        {
-            QListWidgetItem* item_ = ui->list_connections->item(i);
-            if (item_->text() != source) available_port_names.push_back(item_->text());
-        }
-        if (available_port_names.size() > 0)
-        {
-            RelayDialog relay_dialog(this, source, available_port_names);
-            QVector<QString> currentRoutes;
-            connection_manager_->get_routing(source, currentRoutes);
-            relay_dialog.set_selected_ports(currentRoutes);
-            connect(connection_manager_, &connection_manager::port_names_updated,
-                    &relay_dialog, &RelayDialog::update_ports);
-            connect(&relay_dialog, &RelayDialog::selected_items, connection_manager_, &connection_manager::update_routing, Qt::SingleShotConnection);
-            connect(connection_manager_, &connection_manager::port_renamed, &relay_dialog,
-                    [&relay_dialog](quint64, const QString &oldName, const QString &newName) {
-                        relay_dialog.rename_port(oldName, newName);
-                    });
-            relay_dialog.exec();
-            update_port_status_txt();
-        }
-    }
-
-}
-
-
 void KGroundControl::on_btn_joystick_clicked()
 {
     Joystick_manager* joystick_manager_ = new Joystick_manager(); //don't set parent so the window can be below the main one
     joystick_manager_->setAttribute(Qt::WidgetAttribute::WA_DeleteOnClose, true); //this will do cleanup automatically on closure of its window
     connect(this, &KGroundControl::about2close, joystick_manager_, &Joystick_manager::prepareForShutdown, Qt::DirectConnection);
     connect(this, &KGroundControl::about2close, joystick_manager_, &Joystick_manager::close, Qt::DirectConnection);
-
-    // mirror mocap wiring: keep relay availability updated
-    connect(connection_manager_, &connection_manager::port_names_updated,
-            joystick_manager_, &Joystick_manager::update_relay_port_list, Qt::QueuedConnection);
-    connect(joystick_manager_, &Joystick_manager::get_port_names,
-            connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
-    // immediately fetch current list and forward it
-    joystick_manager_->update_relay_port_list(joystick_manager_->get_port_names());
-
-    connect(mavlink_manager_, &mavlink_manager::sysid_list_changed,
-            joystick_manager_, &Joystick_manager::update_relay_sysid_list, Qt::QueuedConnection);
-    connect(joystick_manager_, &Joystick_manager::get_sysids,
-            mavlink_manager_, &mavlink_manager::get_sysids, Qt::DirectConnection);
-
-    connect(mavlink_manager_, &mavlink_manager::compid_list_changed,
-            joystick_manager_, &Joystick_manager::update_relay_compids, Qt::QueuedConnection);
-    connect(joystick_manager_, &Joystick_manager::get_compids,
-            mavlink_manager_, &mavlink_manager::get_compids, Qt::DirectConnection);
-
-    // immediately pre-fill sysid and compid selectors (ports already fetched above)
-    {
-        QVector<uint8_t> sysids = joystick_manager_->get_sysids();
-        joystick_manager_->update_relay_sysid_list(sysids);
-        for (uint8_t sid : sysids)
-            joystick_manager_->update_relay_compids(sid, joystick_manager_->get_compids(sid));
-    }
-
-    // frame id handling not required here – joystick relay does not use mocap frames
 
     joystick_manager_->show();
 }
@@ -1599,24 +1408,6 @@ void KGroundControl::on_btn_check_updates_clicked()
     
     // Non-blocking, safe check (not silent - will show "no updates" message)
     update_manager_->checkForUpdates(updateUrl, false);
-}
-
-void KGroundControl::on_chk_auto_update_toggled(bool checked)
-{
-    qDebug() << "[KGroundControl] Auto-update checkbox toggled:" << checked;
-    settings.check_updates_on_startup = checked;
-    // Settings will be saved in save_settings() when app closes
-}
-
-void KGroundControl::on_chk_auto_install_toggled(bool checked)
-{
-#ifdef Q_OS_LINUX
-    qDebug() << "[KGroundControl] Auto-install checkbox toggled:" << checked;
-    settings.auto_install_on_startup = checked;
-    // Behavior for desktop entry and binary location will respect this
-#else
-    Q_UNUSED(checked);
-#endif
 }
 
 void KGroundControl::on_btn_reinstall_clicked()

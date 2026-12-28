@@ -604,91 +604,7 @@
          </item>
          <item>
           <layout class="QGridLayout" name="gridLayout_2">
-           <item row="0" column="1">
-            <widget class="QLineEdit" name="txt_connection_read_rate">
-             <property name="sizePolicy">
-              <sizepolicy hsizetype="MinimumExpanding" vsizetype="Maximum">
-               <horstretch>30</horstretch>
-               <verstretch>0</verstretch>
-              </sizepolicy>
-             </property>
-             <property name="minimumSize">
-              <size>
-               <width>157</width>
-               <height>30</height>
-              </size>
-             </property>
-             <property name="maximumSize">
-              <size>
-               <width>16777215</width>
-               <height>16777215</height>
-              </size>
-             </property>
-             <property name="inputMask">
-              <string notr="true"/>
-             </property>
-             <property name="text">
-              <string notr="true">500</string>
-             </property>
-             <property name="maxLength">
-              <number>10</number>
-             </property>
-             <property name="frame">
-              <bool>true</bool>
-             </property>
-            </widget>
-           </item>
            <item row="0" column="0">
-            <widget class="QLabel" name="textBrowser_9">
-             <property name="sizePolicy">
-              <sizepolicy hsizetype="Minimum" vsizetype="Fixed">
-               <horstretch>0</horstretch>
-               <verstretch>0</verstretch>
-              </sizepolicy>
-             </property>
-             <property name="minimumSize">
-              <size>
-               <width>140</width>
-               <height>30</height>
-              </size>
-             </property>
-             <property name="maximumSize">
-              <size>
-               <width>16777215</width>
-               <height>16777215</height>
-              </size>
-             </property>
-             <property name="text">
-              <string>Processing Rate:</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="2">
-            <widget class="QLabel" name="textBrowser_13">
-             <property name="sizePolicy">
-              <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
-               <horstretch>0</horstretch>
-               <verstretch>0</verstretch>
-              </sizepolicy>
-             </property>
-             <property name="minimumSize">
-              <size>
-               <width>43</width>
-               <height>30</height>
-              </size>
-             </property>
-             <property name="maximumSize">
-              <size>
-               <width>40</width>
-               <height>30</height>
-              </size>
-             </property>
-             <property name="text">
-              <string>(Hz)</string>
-             </property>
-            </widget>
-           </item>
-           <item row="1" column="0">
             <widget class="QLabel" name="textBrowser_12">
              <property name="sizePolicy">
               <sizepolicy hsizetype="Minimum" vsizetype="Fixed">
@@ -713,7 +629,7 @@
              </property>
             </widget>
            </item>
-           <item row="1" column="1" colspan="2">
+           <item row="0" column="1">
             <widget class="QComboBox" name="cmbx_connection_priority">
              <property name="sizePolicy">
               <sizepolicy hsizetype="MinimumExpanding" vsizetype="Maximum">
@@ -1667,52 +1583,19 @@
               </layout>
              </item>
              <item>
-              <layout class="QVBoxLayout" name="verticalLayout_13">
-               <property name="spacing">
-                <number>3</number>
-               </property>
+              <layout class="QVBoxLayout" name="relayRateLayout">
                <item>
-                <widget class="QLabel" name="textBrowser_6">
-                 <property name="sizePolicy">
-                  <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
-                   <horstretch>0</horstretch>
-                   <verstretch>0</verstretch>
-                  </sizepolicy>
-                 </property>
-                 <property name="text">
-                  <string>Update Rate:</string>
-                 </property>
+                <widget class="QLabel" name="relayRateLabel">
+                 <property name="text"><string>Stream rate</string></property>
                 </widget>
                </item>
                <item>
-                <widget class="QLineEdit" name="txt_relay_update_rate_hz">
-                 <property name="sizePolicy">
-                  <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
-                   <horstretch>0</horstretch>
-                   <verstretch>0</verstretch>
-                  </sizepolicy>
-                 </property>
-                 <property name="minimumSize">
-                  <size>
-                   <width>75</width>
-                   <height>30</height>
-                  </size>
-                 </property>
-                 <property name="maximumSize">
-                  <size>
-                   <width>16777215</width>
-                   <height>16777215</height>
-                  </size>
-                 </property>
-                 <property name="inputMask">
-                  <string notr="true"/>
-                 </property>
-                 <property name="text">
-                  <string notr="true">40</string>
-                 </property>
-                 <property name="maxLength">
-                  <number>10</number>
-                 </property>
+                <widget class="QSpinBox" name="relayRate">
+                 <property name="toolTip"><string>Send the latest new pose at each tick. Set to zero to send on arrival.</string></property>
+                 <property name="specialValueText"><string>On arrival</string></property>
+                 <property name="suffix"><string> Hz</string></property>
+                 <property name="maximum"><number>1000</number></property>
+                 <property name="value"><number>40</number></property>
                 </widget>
                </item>
               </layout>

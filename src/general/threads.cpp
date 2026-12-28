@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
+ *    Copyright (C) 2025  Yevhenii Kovryzhenko. All rights reserved.
  *
  *    This program is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU Affero General Public License as published by
@@ -32,42 +32,37 @@
  *
  ****************************************************************************/
 
-#ifndef SOURCE_SELECTION_H
-#define SOURCE_SELECTION_H
+#include "general/threads.h"
 
-#include <QComboBox>
-#include <QSignalBlocker>
-#include <QStringList>
+generic_thread::generic_thread(QObject* parent, generic_thread_settings* settings_in_)
+    : QThread(parent)
+{
+    mutex = new QMutex;
+    update_settings(settings_in_);
+}
+generic_thread::~generic_thread(void)
+{
+    delete mutex;
+}
+void generic_thread::save_settings(QSettings &qsettings)
+{
+    generic_thread_settings_.save(qsettings);
+}
+void generic_thread::load_settings(QSettings &qsettings)
+{
+    generic_thread_settings_.load(qsettings);
+}
+void generic_thread::update_settings(generic_thread_settings* settings_in_)
+{
+    QMutexLocker lock(mutex);
+    if (generic_thread_settings_.priority != settings_in_->priority && isRunning())
+    {
+        setPriority(settings_in_->priority);
+    }
+    generic_thread_settings_ = *settings_in_;
+}
 
-// Refresh by identity, never by row. Unavailable configured targets stay unselected;
-// browsing selectors can choose the first surviving item. No placeholder is an item.
-namespace source_selection {
-inline void sync(QComboBox *box, const QStringList &values, const QString &selected,
-                 bool chooseFirst = true)
+QString generic_thread::get_settings_QString(void)
 {
-    QStringList clean;
-    for (const auto &value : values)
-        if (!value.isEmpty() && !clean.contains(value)) clean.append(value);
-    const QSignalBlocker blocker(box);
-    box->clear();
-    for (const auto &value : clean) box->addItem(value, value);
-    const int index = clean.indexOf(selected);
-    box->setPlaceholderText(selected.isEmpty() ? QStringLiteral("No selection")
-                                             : QStringLiteral("Unavailable: %1").arg(selected));
-    box->setCurrentIndex(index >= 0 ? index : (chooseFirst && !clean.isEmpty() ? 0 : -1));
-    box->setEnabled(!clean.isEmpty());
+    return generic_thread_settings_.get_QString();
 }
-inline void sync(QComboBox *box, const QStringList &values)
-{
-    sync(box, values, box->currentText());
-}
-inline void sync_target(QComboBox *box, const QStringList &values)
-{
-    const QString selected = box->currentIndex() >= 0 ? box->currentText()
-        : box->property("selectedSource").toString();
-    sync(box, values, selected, selected.isEmpty());
-    if (box->currentIndex() >= 0) box->setProperty("selectedSource", box->currentText());
-    else if (!selected.isEmpty()) box->setProperty("selectedSource", selected);
-}
-}
-#endif

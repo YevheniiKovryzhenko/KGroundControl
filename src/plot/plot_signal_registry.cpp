@@ -98,8 +98,19 @@ void PlotSignalRegistry::appendSample(const QString& id, qint64 t_ns, double val
         while (keepFrom < N && vec[keepFrom].t_ns < oldest_ns) ++keepFrom;
         if (keepFrom > 0) vec.erase(vec.begin(), vec.begin() + keepFrom);
     }
+    // Retain every sample, but post at most one pending display update.
+    const bool scheduled = !pendingSignals_.isEmpty();
+    pendingSignals_.insert(id);
+    if (scheduled) return;
     guard.unlock();
-    emit samplesAppended(id);
+    QMetaObject::invokeMethod(this, [this] {
+        QSet<QString> pending;
+        {
+            QWriteLocker locker(&lock_);
+            pending.swap(pendingSignals_);
+        }
+        for (const auto &id : pending) emit samplesAppended(id);
+    }, Qt::QueuedConnection);
 }
 
 QVector<PlotSignalDef> PlotSignalRegistry::listSignals() const {
@@ -147,14 +158,6 @@ double PlotSignalRegistry::bufferDurationSec() const {
 qint64 PlotSignalRegistry::epochNs() const {
     QReadLocker guard(&lock_);
     return epoch_ns_;
-}
-
-void PlotSignalRegistry::resetEpochToNow() {
-    {
-        QWriteLocker guard(&lock_);
-        epoch_ns_ = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch() * 1000000LL;
-    }
-    emit epochChanged(epoch_ns_);
 }
 
 void PlotSignalRegistry::clearAllSamplesAndResetEpoch() {

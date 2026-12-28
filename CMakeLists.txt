@@ -159,20 +159,21 @@ endif()
 
 set(PROJECT_HEADERS
     include/kgroundcontrol.h
-    include/settings.h
-    include/threads.h
-    include/relaydialog.h
-    include/signal_filters.h
     # include/cartography.h
-    include/default_ui_config.h
-    include/update_manager.h
-    include/update_manifest.h
+
+    # General
+    include/general/settings.h
+    include/general/threads.h
+    include/general/widget_helpers.h
+
+    # Updates
+    include/updates/update_manager.h
+    include/updates/update_manifest.h
 
     # Logging
     include/logging/log_manager.h
     
     # Hardware I/O group
-    include/source_selection.h
     include/hardware_io/connection_manager.h
     include/hardware_io/generic_port.h
     include/hardware_io/joystick.h
@@ -182,8 +183,11 @@ set(PROJECT_HEADERS
     include/hardware_io/udp_port.h
     
     # MAVLink Communication group
+    include/mavlink_communication/source_selection.h
     include/mavlink_communication/mavlink_enum_types.h
     include/mavlink_communication/mavlink_inspector.h
+    include/mavlink_communication/parameter_store.h
+    include/mavlink_communication/parameter_window.h
     include/mavlink_communication/remote_control_manager.h
     include/mavlink_communication/keybinddialog.h
     include/mavlink_communication/flight_mode_discovery.h
@@ -201,18 +205,19 @@ set(PROJECT_HEADERS
     include/plot/plot_signal_ui_helpers.h
     include/plot/plot_canvas.h
     include/plot/create_3d_group_dialog.h
-    include/plot/sci_doublespinbox.h
 )
 
 set(PROJECT_SOURCES
     src/kgroundcontrol.cpp
     src/main.cpp
-    src/settings.cpp
-    src/threads.cpp
-    src/relaydialog.cpp
-    src/signal_filters.cpp
-    src/default_ui_config.cpp
-    src/update_manager.cpp
+
+    # General
+    src/general/settings.cpp
+    src/general/threads.cpp
+    src/general/widget_helpers.cpp
+
+    # Updates
+    src/updates/update_manager.cpp
 
     # Logging
     src/logging/log_manager.cpp
@@ -227,6 +232,8 @@ set(PROJECT_SOURCES
     
     # MAVLink Communication group
     src/mavlink_communication/mavlink_inspector.cpp
+    src/mavlink_communication/parameter_store.cpp
+    src/mavlink_communication/parameter_window.cpp
     src/mavlink_communication/remote_control_manager.cpp
     src/mavlink_communication/keybinddialog.cpp
     src/mavlink_communication/flight_mode_discovery.cpp
@@ -250,8 +257,6 @@ set(PROJECT_UI
     ui/kgroundcontrol.ui
     ui/mavlink_inspector.ui
     ui/mocap_manager.ui
-    ui/relaydialog.ui
-    ui/mavlink_inspector_msg.ui
     ui/keybinddialog.ui
     # ui/cartography.ui
     ui/joystick_manager.ui

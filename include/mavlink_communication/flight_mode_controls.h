@@ -15,6 +15,8 @@
 #endif
 #include "all/mavlink.h"
 
+// Binds the selected vehicle's advertised modes to buttons and input devices.
+// Keep bindings by mode identity because the vehicle can reorder the list.
 class FlightModeControls : public QWidget
 {
     Q_OBJECT
@@ -25,10 +27,13 @@ public:
     void clearBindings();
     void clearBindingFor(const ButtonInput &input);
 signals:
-    bool sendCommand(QString port, uint8_t system, uint8_t component, uint16_t command, float p1, float p2, float p3);
+    bool sendCommand(QString port, uint8_t system, uint8_t component, uint16_t command, float p1, float p2,
+                     float p3);
     void bindingAssigned(const ButtonInput &input);
+
 private:
-    struct Action {
+    struct Action
+    {
         mavlink_available_modes_t mode{};
         QWidget *row = nullptr;
         QPushButton *button = nullptr;

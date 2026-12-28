@@ -35,6 +35,8 @@ void bindPlotCheckBox(QCheckBox* cb, const QString& id, const QString& label)
     cb->setEnabled(!id.isEmpty());
     PlotSignalRegistry::instance().updateLabel(id, label);
 
+    // Inspector rows are reused when the selected source changes. Read the
+    // current ID on each toggle so a reused checkbox never tags its old field.
     if (!cb->property(kPlotBindingConnected).toBool()) {
         QObject::connect(cb, &QCheckBox::toggled, cb, [cb](bool on){
             const QString plotId = cb->property(kPlotIdProperty).toString();

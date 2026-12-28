@@ -37,12 +37,13 @@
 #define CONNECTION_MANAGER_H
 
 #include <QListWidget>
+#include <QWaitCondition>
+#include <deque>
 #include <QPointer>
 
 #include "hardware_io/generic_port.h"
 #include "mavlink_communication/mavlink_inspector.h"
-#include "hardware_io/generic_port.h"
-#include "threads.h"
+#include "general/threads.h"
 
 /*
  * Port Read Thread Class
@@ -56,18 +57,30 @@ class port_read_thread : public generic_thread
     Q_OBJECT
 
 public:
-    explicit port_read_thread(QObject* parent, generic_thread_settings *new_settings);
-    // ~port_read_thread();
-
-    void run();
+    explicit port_read_thread(QObject* parent, generic_thread_settings *new_settings, Generic_Port *port,
+                              VehicleReportStore::Input reports);
+    void receive(const QByteArray &bytes);
+    void stop();
+    void run() override;
 
 signals:
-    bool read_message(void* message, int mavlink_channel_);
-    bool message_received(void* message, qint64 msg_time_stamp, quint64 generation);
-    int write_message(void* message);
+    void message_received(const mavlink_message_t &message, qint64 timestamp, quint64 generation);
 
 private:
-    // mavlink_message_t message;
+    struct Sample {
+        mavlink_message_t message;
+        qint64 timestamp;
+        quint64 generation;
+    };
+    void deliver();
+    Generic_Port *const port_;
+    const VehicleReportStore::Input reports_;
+    QWaitCondition available_;
+    QByteArray pending_;
+    bool reset_parser_ = false;
+    std::deque<Sample> samples_;
+    bool delivery_pending_ = false;
+    quint64 skipped_ = 0;
 };
 
 
@@ -154,7 +167,6 @@ public slots:
     bool is_heartbeat_emited(QString port_name_);
     int write_mavlink_msg_2port(QString port_name_, void* msg_);
     bool can_command(QString port, uint8_t system, mavlink_enums::mavlink_component_id component);
-    void write_report_request(quint64 connection, quint64 session, const QByteArray &bytes);
 
 
     QString get_port_settings_QString(QString port_name_);
@@ -173,7 +185,6 @@ public slots:
     bool load_saved_connections(QSettings &qsettings, mavlink_manager* mavlink_manager_, QStringList &loaded_port_names);
     bool load_routing(QSettings &qsettings);
 
-    bool get_ports(QVector<QString> &port_names_out, QVector<Generic_Port*> &Ports_out);//for external liking
     bool get_port(QString port_name, Generic_Port** port);
     bool set_enabled(const QString &name, bool enabled);
     bool is_enabled(const QString &name) const;
@@ -193,6 +204,9 @@ private:
     QMutex* mutex;
     unsigned int n_connections = 0;
 
+    // Every socket and serial device shares this event loop. Direct routes
+    // therefore always execute on the destination device's owning thread.
+    QThread io_thread_;
     QVector<Generic_Port*> Ports;
     QVector<QString> port_names;
     QVector<port_read_thread*> PortThreads;

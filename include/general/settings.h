@@ -252,6 +252,7 @@ public:
     // Plotting buffer (seconds)
     double plot_buffer_duration_sec = 60.0;
     int vehicle_report_history_limit = 1000;
+    bool auto_fetch_parameters = false;
     
     // Auto-update preferences
     bool check_updates_on_startup = true;
@@ -335,7 +336,7 @@ public:
     mocap_relay_msg_opt msg_option = mavlink_vision_position_estimate;
     uint8_t sysid = 0;
     mavlink_enums::mavlink_component_id compid = mavlink_enums::ALL;
-    uint32_t update_rate_hz = 40;
+    unsigned update_rate_hz = 40; // zero sends on arrival
     int priority = 0;
 
     QString get_QString(void);

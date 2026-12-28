@@ -32,8 +32,8 @@
  *
  ****************************************************************************/
 
-#include "settings.h"
-#include "default_ui_config.h"
+#include "general/settings.h"
+#include "general/widget_helpers.h"
 #include "logging/log_manager.h"
 #include <QDebug>
 
@@ -245,27 +245,24 @@ bool udp_settings::load(QSettings &settings)
 
 QString generic_thread_settings::get_QString(void)
 {
-    QString text_out_ = "Update Rate: " + QString::number(update_rate_hz) + " (Hz)\n";
-    text_out_ += default_ui_config::Priority::value2key(priority) + "\n";
-    return text_out_;
+    return widget_helpers::Priority::value2key(priority) + "\n";
 }
 void generic_thread_settings::save(QSettings &settings)
 {
 
     settings.beginGroup("generic_thread_settings");
-    settings.setValue("update_rate_hz", update_rate_hz);
+    settings.remove("update_rate_hz");
     settings.setValue("priority", static_cast<int32_t>(priority));
     settings.endGroup();
 }
 bool generic_thread_settings::load(QSettings &settings)
 {
     settings.beginGroup("generic_thread_settings");
-    if (!(settings.contains("update_rate_hz") && settings.contains("priority")))
+    if (!settings.contains("priority"))
     {
         settings.endGroup();
         return false;
     }
-    update_rate_hz = settings.value("update_rate_hz").toInt();
     priority = static_cast<QThread::Priority>(settings.value("priority").toInt());
     settings.endGroup();
     return true;
@@ -299,6 +296,7 @@ void kgroundcontrol_settings::save(QSettings &settings)
     settings.setValue("font_point_size", font_point_size);
     settings.setValue("plot_buffer_duration_sec", plot_buffer_duration_sec);
     settings.setValue("vehicle_report_history_limit", qBound(1, vehicle_report_history_limit, 10000));
+    settings.setValue("auto_fetch_parameters", auto_fetch_parameters);
     settings.setValue("check_updates_on_startup", check_updates_on_startup);
     settings.setValue("mavlink_logging_enabled", mavlink_logging_enabled);
     settings.setValue("mavlink_logging_directory", mavlink_logging_directory.trimmed());
@@ -320,6 +318,7 @@ bool kgroundcontrol_settings::load(QSettings &settings)
     font_family = settings.value("font_family", font_family).toString();
     font_point_size = settings.value("font_point_size", font_point_size).toInt();
     plot_buffer_duration_sec = settings.value("plot_buffer_duration_sec", plot_buffer_duration_sec).toDouble();
+    auto_fetch_parameters = settings.value("auto_fetch_parameters", auto_fetch_parameters).toBool();
     check_updates_on_startup = settings.value("check_updates_on_startup", check_updates_on_startup).toBool();
     mavlink_logging_enabled = settings.value("mavlink_logging_enabled", mavlink_logging_enabled).toBool();
     const QString default_log_dir = log_manager::default_log_directory();
@@ -418,6 +417,8 @@ mocap_relay_settings::mocap_relay_settings(mocap_relay_settings &other)
     msg_option = other.msg_option;
     sysid = other.sysid;
     compid = other.compid;
+    update_rate_hz = other.update_rate_hz;
+    priority = other.priority;
 }
 
 mocap_relay_settings::~mocap_relay_settings()
@@ -451,7 +452,7 @@ void mocap_relay_settings::save(QSettings &settings)
         settings.setValue("msg_option", static_cast<uint>(msg_option));
         settings.setValue("sysid", sysid);
         settings.setValue("compid", static_cast<int32_t>(compid));
-        settings.setValue("update_rate_hz", static_cast<int>(update_rate_hz));
+        settings.setValue("update_rate_hz", update_rate_hz);
         settings.setValue("priority", static_cast<int>(priority));
         // settings.endGroup();
         settings.endGroup();
@@ -471,8 +472,7 @@ bool mocap_relay_settings::load(QSettings &settings)
     msg_option = static_cast<mocap_relay_msg_opt>(settings.value("msg_option").toUInt());
     sysid = settings.value("sysid").toUInt();
     compid = static_cast<mavlink_enums::mavlink_component_id>(settings.value("compid").toUInt());
-    // Optional fields with defaults for backward compatibility
-    update_rate_hz = settings.value("update_rate_hz", update_rate_hz).toUInt();
+    update_rate_hz = qBound(0, settings.value("update_rate_hz", 40).toInt(), 1000);
     priority = settings.value("priority", priority).toInt();
     settings.endGroup();
     return true;

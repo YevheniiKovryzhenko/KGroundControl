@@ -40,9 +40,11 @@
 #include <QObject>
 #include <QList>
 
-#include "threads.h"
+#include "general/threads.h"
+#include "mavlink_communication/source_selection.h"
 
 #include <QMutex>
+#include <QPointer>
 #include <QVector>
 #include <QString>
 #include <QMap>
@@ -53,6 +55,7 @@
 
 class QJoystickDevice;
 class connection_manager;
+class mavlink_manager;
 class Generic_Port;
 
 //this function applies linear maping for transforming anything in [in_min, in_max] into [out_min, out, max] range
@@ -116,6 +119,8 @@ public:
     void load(QSettings &s);
 };
 
+class SDL_Joysticks;
+
 namespace remote_control {
     QByteArray encodeJoystickControls(const JoystickRelaySettings &settings, const QVector<int> &roles, kgroundcontrol_settings sender, const QVector<QString> &values = {});
 
@@ -173,8 +178,8 @@ namespace remote_control {
         SharedRoleValues();
         ~SharedRoleValues();
 
-        // Set value for a role (thread-safe)
         void setValue(int role, qreal value);
+        void remove(int role);
         // Get value for a role (thread-safe, returns 0 if not set)
         qreal getValue(int role);
         // Get all current values (thread-safe)
@@ -242,7 +247,7 @@ namespace remote_control {
                 AUX_17,
                 AUX_18,
                 AUX_19,
-                AUX_20                
+                AUX_20
             };
             Q_ENUM(role)
         };
@@ -274,6 +279,7 @@ namespace remote_control {
                     bool is_fully_configured(void);
                     void reset(void);
                     qreal apply_calibration(qreal value) const;
+                    qreal map_output(qreal calibrated) const;
                 };
 
                 class manager : public QObject
@@ -302,9 +308,6 @@ namespace remote_control {
 
                     void fetch_update(void);
 
-                    // compute mapped output for an arbitrary raw input using current settings
-                    qreal map_value(qreal raw) const;
-
                     // accessors for current configuration (used by UI layer)
                     int role(void) const;
                     qreal min_val(void) const;
@@ -321,6 +324,8 @@ namespace remote_control {
                     void assigned_value_updated(int role, qreal value);
 
                 protected:
+                    qreal lastAxis_ = 0;
+                    mutable QRecursiveMutex inputMutex_;
                     settings settings_;
 
                 private:
@@ -393,6 +398,7 @@ namespace remote_control {
                     void assigned_value_updated(int role, qreal value);
 
                 protected:
+                    mutable QRecursiveMutex inputMutex_;
                     settings settings_;
                     bool   prev_pressed_  = false;
                     bool   toggle_state_  = false;
@@ -448,6 +454,7 @@ namespace remote_control {
                     void assigned_value_updated(int role, qreal value);
 
                 protected:
+                    mutable QRecursiveMutex inputMutex_;
                     settings settings_;
                 };
             } // namespace joystick
@@ -489,9 +496,6 @@ namespace remote_control {
         void saveRelays();
         void loadRelays();
 
-        // access to joystick device information
-        QStringList deviceNames() const;
-        int deviceCount() const;
         void applyDeviceCalibration(const QString &hardwareId);
 
         // Accessors for axis/button/pov managers
@@ -508,20 +512,14 @@ namespace remote_control {
 
         // ---- Connection management (call from main thread) ----
         // Provide a connection_manager so relay threads can be wired to their ports.
-        void setConnectionManager(connection_manager* cm);
-        // Notify backend of currently-available ports/sysids/compids.
-        // Backend will auto-enable/disable relay threads and rewire write_to_port.
-        void onPortsUpdated(const QStringList& ports);
+        void setConnectionManager(connection_manager *connections, mavlink_manager *mavlink);
+        QStringList portNames() const;
+        QList<source_selection::Target> availableTargets() const;
         void renamePort(const QString &oldName, const QString &newName);
-        void onSysidsUpdated(const QVector<uint8_t>& sysids);
-        void onCompidsUpdated(uint8_t sysid, const QVector<mavlink_enums::mavlink_component_id>& compids);
         // Set the user's intent for a relay (called when UI checkbox toggled).
         void setRelayUserEnabled(int idx, bool enabled);
-        // Rewire write_to_port connections for all threads (call after sync_relay_threads).
-        void rewireRelayPorts();
         // Query backend state for UI display.
         bool isRelayConnectable(int idx);
-        bool isRelayUserEnabled(int idx);
 
         // Command management
         int commandCount() const;
@@ -543,6 +541,7 @@ namespace remote_control {
 
     signals:
         void relaysReady();
+        void targetsChanged();
         // Emitted when a relay's connectable or user-enabled state changes.
         void relayStateChanged(int idx, bool connectable, bool userEnabled);
         // Emitted when the relay count changes (add/remove).
@@ -550,8 +549,6 @@ namespace remote_control {
         // Emitted when settings for a specific relay change (name, port, etc.).
         void relaySettingsChanged(int idx);
         // raw update signals emitted for every joystick event, bypassing mapping
-        void rawAxisValueUpdated(int joystick, int axis, qreal value);
-        void rawButtonValueUpdated(int joystick, int button, qreal value);
         void rawPovValueUpdated(int joystick, int pov, qreal value);
         // broadcast whenever any axis/button manager produces a mapped (assigned) value
         void roleValueUpdated(int role, qreal value);
@@ -562,9 +559,8 @@ namespace remote_control {
         void commandStateChanged(int idx, bool connectable);
         void commandCountChanged();
         void commandModesChanged(QString uid);
-        bool armRequest(QString port, uint8_t system, mavlink_enums::mavlink_component_id component, bool active, bool force);
+        void commandPacket(quint64 connection, quint64 generation, mavlink_message_t packet);
         bool modeRequest(QString port, uint8_t system, mavlink_enums::mavlink_component_id component, uint16_t command, float p1, float p2, float p3);
-        bool terminationRequest(QString port, uint8_t system, mavlink_enums::mavlink_component_id component);
 
 
         void kgroundcontrol_settings_updated(kgroundcontrol_settings* kground_control_settings_in_);
@@ -585,15 +581,21 @@ namespace remote_control {
         void subscribeButtonManager(channel::button::joystick::manager *m);
         void subscribePovManager(channel::pov::joystick::manager *m);
 
-        // Snapshot of QJoystickDevice* captured on the main thread at construction.
-        // run() uses this so it never needs to call inputDevices() cross-thread.
-        QList<QJoystickDevice*> m_initialDevices;
+        struct DeviceChannels {
+            int id;
+            QVector<channel::axis::joystick::manager*> axes;
+            QVector<channel::button::joystick::manager*> buttons;
+            QVector<channel::pov::joystick::manager*> hats;
+        };
+        void refreshDevices();
+        QMutex devicesMutex_;
+        QHash<int, DeviceChannels> devices_;
+        ::SDL_Joysticks *sdl_ = nullptr;
 
         // ---- Connection management state ----
         connection_manager* m_connectionManager = nullptr;
-        QStringList m_availPorts;
-        QVector<uint8_t> m_availSysids;
-        QHash<uint8_t, QVector<mavlink_enums::mavlink_component_id>> m_availCompids;
+        mavlink_manager *m_mavlink = nullptr;
+        void refreshTargets();
         // Port name currently wired for each relay thread's write_to_port signal.
         QVector<QString> m_relayCurWiredPort;
 
@@ -604,41 +606,34 @@ namespace remote_control {
         // Command dispatcher state
         QMutex m_commandMutex;
         QVector<JoystickCommandSettings> m_commandSettings;
-        bool m_lastArmState = false;
-        bool m_lastTerminateState = false;
-        QMap<int, bool> m_lastModeStates; // Tracks last active state per mode role
-        
+        struct Destination {
+            quint64 connection, generation;
+            uint8_t fromSystem, fromComponent, system, component;
+            FlightModeDiscovery::Command command;
+        };
+        QHash<int, QVector<Destination>> actions_;
+        QHash<int, bool> activeRoles_;
+        QHash<quint64, QPointer<Generic_Port>> commandPorts_;
+        void refreshCommands();
         void onRoleValueUpdated(int role, qreal value);
         
         QHash<QString, FlightModeDiscovery *> m_modeCatalogs;
-        void sendArmDisarmCommand(const JoystickCommandSettings& cmd, bool active);
-        void sendSetModeCommand(const JoystickCommandSettings& cmd, int role);
-        void sendFlightTerminationCommand(const JoystickCommandSettings& cmd);
         void applyCommandConnectability(int idx);
 
         kgroundcontrol_settings kgroundcontrol_settings_;
     };
 
-    // Global storage for raw unassigned joystick values, keyed by device and index.
-    // This mirrors SharedRoleValues but for raw data; it allows UI and other
-    // subsystems to pull the latest value without subscribing directly to
-    // QJoysticks.  Managers update it whenever they emit unassigned_value_updated.
+    // Axis and POV displays pull the latest samples. Button LEDs consume events directly.
     class SharedRawValues {
     public:
-        SharedRawValues();
-        ~SharedRawValues();
-
         void setAxisValue(int joystick, int axis, qreal value);
         qreal getAxisValue(int joystick, int axis);
-        void setButtonValue(int joystick, int button, qreal value);
-        qreal getButtonValue(int joystick, int button);
         void setPovValue(int joystick, int pov, qreal value);
         qreal getPovValue(int joystick, int pov);
 
     private:
         QMutex mutex;
         QMap<QPair<int,int>, qreal> axisMap;
-        QMap<QPair<int,int>, qreal> buttonMap;
         QMap<QPair<int,int>, qreal> povMap;
     };
 

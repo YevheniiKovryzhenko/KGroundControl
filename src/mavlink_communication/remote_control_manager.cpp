@@ -1,3 +1,5 @@
+#include <QSemaphore>
+#include <QTimer>
 /****************************************************************************
  *
  *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
@@ -205,22 +207,24 @@ namespace remote_control {
         QMutexLocker locker(mutex);fieldValues=values;
     }
 
-    // fieldRoles is positionally indexed to the message fields exactly as the UI
-    // builds them (populateFields in joystick_manager.cpp):
-    //   mavlink_manual_control  : [x, y, z, r, button1..button16]  (0-based)
-    //   mavlink_rc_channels /
-    //   mavlink_rc_channels_overwrite : [chan1..chan8]
-    // Values are taken directly from sharedRoleValues() — no re-mapping.
+    // Role assignments and constant values follow relayFieldNames() order.
     QByteArray encodeJoystickControls(const JoystickRelaySettings& s,
                                         const QVector<int>& fieldRoles,
                                         kgroundcontrol_settings kgc_settings, const QVector<QString> &values)
     {
+        thread_local mavlink_status_t txStatus{};
+        const auto roles = sharedRoleValues().getAllValues();
+        for (int role : fieldRoles) {
+            if (role <= 0) continue;
+            const auto it = roles.constFind(role);
+            if (it == roles.cend() || !std::isfinite(it.value())) return {};
+        }
         // Returns the current role output for field fi, or 0.0 if unassigned.
         auto getVal = [&](int fi) -> qreal {
             if (fi < 0) return 0.0;
             int role = fieldRoles.value(fi, 0);
             if (role <= 0) { bool ok=false;const double value=values.value(fi).toDouble(&ok);return ok && std::isfinite(value) ? value : 0.0; }
-            return sharedRoleValues().getValue(role);
+            return roles.value(role);
         };
         // True when field fi has a role assigned.
         auto hasRole = [&](int fi) -> bool {
@@ -247,11 +251,15 @@ namespace remote_control {
             //   36   : s  (pitch-only axis)
             //   37   : t  (roll-only axis)
             //   38-43: aux1..aux6
-            auto toI16 = [](qreal v) -> int16_t { return static_cast<int16_t>(std::clamp(std::isfinite(v) ? v : 0.0, -1000.0, 1000.0)); };
-            int16_t x = hasRole(0) ? toI16(getVal(0)) : INT16_MAX;
-            int16_t y = hasRole(1) ? toI16(getVal(1)) : INT16_MAX;
-            int16_t z = hasRole(2) ? static_cast<int16_t>(std::clamp(getVal(2), 0.0, 1000.0)) : INT16_MAX;
-            int16_t r = hasRole(3) ? toI16(getVal(3)) : INT16_MAX;
+            // MANUAL_CONTROL uses normalized inputs, including constant fields.
+            auto manualAxis = [&](int field) -> int16_t {
+                const double value = getVal(field);
+                return static_cast<int16_t>(std::round(std::clamp(value, field == 2 ? 0.0 : -1.0, 1.0) * 1000));
+            };
+            const int16_t x = hasRole(0) ? manualAxis(0) : INT16_MAX;
+            const int16_t y = hasRole(1) ? manualAxis(1) : INT16_MAX;
+            const int16_t z = hasRole(2) ? manualAxis(2) : INT16_MAX;
+            const int16_t r = hasRole(3) ? manualAxis(3) : INT16_MAX;
             uint16_t buttons = 0;
             for (int b = 0; b < 16; ++b)
                 if (getVal(4 + b) > 0.5) buttons |= static_cast<uint16_t>(1u << b);
@@ -262,17 +270,17 @@ namespace remote_control {
             if (s.enable_extensions) {
                 for (int b = 0; b < 16; ++b)
                     if (getVal(20 + b) > 0.5) buttons2 |= static_cast<uint16_t>(1u << b);
-                sv = toI16(getVal(36));
-                tv = toI16(getVal(37));
+                sv = manualAxis(36);
+                tv = manualAxis(37);
                 if (hasRole(36)) ext |= static_cast<uint8_t>(1u << 0); // s valid
                 if (hasRole(37)) ext |= static_cast<uint8_t>(1u << 1); // t valid
                 for (int a = 0; a < 6; ++a) {
-                    aux[a] = toI16(getVal(38 + a));
+                    aux[a] = manualAxis(38 + a);
                     if (hasRole(38 + a)) ext |= static_cast<uint8_t>(1u << (2 + a));
                 }
             }
-            mavlink_msg_manual_control_pack(
-                kgc_settings.sysid, kgc_settings.compid, &msg,
+            mavlink_msg_manual_control_pack_status(
+                kgc_settings.sysid, kgc_settings.compid, &txStatus, &msg,
                 s.sysid,
                 x, y, z, r,
                 buttons, buttons2,
@@ -310,13 +318,12 @@ namespace remote_control {
                 if (hasRole(ch)) { chancount = static_cast<uint8_t>(ch + 1); break; }
             rc.chancount = chancount;
             rc.rssi = UINT8_MAX;
-            mavlink_msg_rc_channels_encode(
-                kgc_settings.sysid, kgc_settings.compid, &msg, &rc);
+            mavlink_msg_rc_channels_encode_status(
+                kgc_settings.sysid, kgc_settings.compid, &txStatus, &msg, &rc);
             break;
         }
 
         case JoystickRelaySettings::mavlink_rc_channels_overwrite: {
-            // All 18 channels; unassigned channels get UINT16_MAX ("ignore this channel").
             mavlink_rc_channels_override_t ov{};
             ov.target_system    = s.sysid;
             ov.target_component = static_cast<uint8_t>(s.compid);
@@ -338,8 +345,8 @@ namespace remote_control {
             ov.chan16_raw = getChan(15);
             ov.chan17_raw = getChan(16);
             ov.chan18_raw = getChan(17);
-            mavlink_msg_rc_channels_override_encode(
-                kgc_settings.sysid, kgc_settings.compid, &msg, &ov);
+            mavlink_msg_rc_channels_override_encode_status(
+                kgc_settings.sysid, kgc_settings.compid, &txStatus, &msg, &ov);
             break;
         }
         }
@@ -350,31 +357,18 @@ namespace remote_control {
     }
 
     void JoystickRelayThread::run() {
-        // simple loop that periodically copies shared role values and emits them
+        StreamClock cadence;
         while (true) {
-            {
-                QMutexLocker locker(mutex);
-                if (stopRequested) break;
-            }
-            bool enabled;
-            {
-                QMutexLocker locker(mutex);
-                enabled = relaySettings.enabled;
-            }
-            if (enabled) {
+            QMutexLocker lk(mutex);
+            if (stopRequested) break;
+            const int hz = relaySettings.update_rate_hz > 0 ? relaySettings.update_rate_hz : 40;
+            if (relaySettings.enabled) {
                 // Pack and send MAVLink bytes to the configured port.
-                JoystickRelaySettings settingsCopy;
-                QVector<int> rolesCopy;
-                QVector<QString> valuesCopy;
-                uint8_t kgcSysidCopy;
-                kgroundcontrol_settings kgc_settings_copy; 
-                {
-                    QMutexLocker lk(mutex);
-                    settingsCopy  = relaySettings;
-                    rolesCopy     = fieldRoles;
-                    valuesCopy    = fieldValues;
-                    kgc_settings_copy  = kgroundcontrol_settings_;
-                }
+                const auto settingsCopy = relaySettings;
+                const auto rolesCopy = fieldRoles;
+                const auto valuesCopy = fieldValues;
+                const auto kgc_settings_copy = kgroundcontrol_settings_;
+                lk.unlock();
                 if (!settingsCopy.Port_Name.isEmpty()) {
                     QByteArray packed = encodeJoystickControls(settingsCopy, rolesCopy, kgc_settings_copy, valuesCopy);
                     if (!packed.isEmpty())
@@ -400,11 +394,10 @@ namespace remote_control {
                         PlotSignalRegistry::instance().appendSample(id, t_ns, value);
                     }
                 }
+            } else {
+                lk.unlock();
             }
-            // sleep according to configured rate (fallback to 40 Hz)
-            int hz = relaySettings.update_rate_hz > 0 ? relaySettings.update_rate_hz : 40;
-            int ms = 1000 / hz;
-            QThread::msleep(ms);
+            cadence.wait(std::clamp(hz, 1, 1000));
         }
     }
 
@@ -415,9 +408,6 @@ namespace remote_control {
     }
 
     // Global storage for raw unassigned joystick values (see header comment)
-    SharedRawValues::SharedRawValues() {}
-    SharedRawValues::~SharedRawValues() {}
-
     void SharedRawValues::setAxisValue(int joystick, int axis, qreal value) {
         QMutexLocker locker(&mutex);
         axisMap[{joystick, axis}] = value;
@@ -426,16 +416,6 @@ namespace remote_control {
     qreal SharedRawValues::getAxisValue(int joystick, int axis) {
         QMutexLocker locker(&mutex);
         return axisMap.value({joystick, axis}, 0.0);
-    }
-
-    void SharedRawValues::setButtonValue(int joystick, int button, qreal value) {
-        QMutexLocker locker(&mutex);
-        buttonMap[{joystick, button}] = value;
-    }
-
-    qreal SharedRawValues::getButtonValue(int joystick, int button) {
-        QMutexLocker locker(&mutex);
-        return buttonMap.value({joystick, button}, 0.0);
     }
 
     void SharedRawValues::setPovValue(int joystick, int pov, qreal value) {
@@ -522,9 +502,13 @@ namespace remote_control {
     // ---------------------------------------------------------------------------
     // Connection management — all methods called from the main thread.
 
-    void manager::setConnectionManager(connection_manager* cm)
+    void manager::setConnectionManager(connection_manager *cm, mavlink_manager *mavlink)
     {
         m_connectionManager = cm;
+        m_mavlink = mavlink;
+        connect(cm, &connection_manager::port_names_updated, this, &manager::refreshTargets);
+        connect(mavlink, &mavlink_manager::source_endpoints_changed, this, &manager::refreshTargets);
+        refreshTargets();
         connect(cm, &connection_manager::port_renamed, this,
                 [this](quint64, const QString &oldName, const QString &newName) { renamePort(oldName, newName); });
     }
@@ -536,12 +520,7 @@ namespace remote_control {
         auto *th = m_relayThreads.at(idx);
         if (!th) return false;
         JoystickRelaySettings s = th->currentSettings();
-        bool portOk = !s.Port_Name.isEmpty() && m_availPorts.contains(s.Port_Name) &&
-            (!m_connectionManager || m_connectionManager->is_enabled(s.Port_Name));
-        bool sysOk  = m_availSysids.contains(s.sysid);
-        bool compOk = m_availCompids.value(s.sysid).contains(s.compid);
-        return portOk && sysOk && compOk &&
-            (!m_connectionManager || m_connectionManager->can_command(s.Port_Name, s.sysid, s.compid));
+        return m_connectionManager && m_connectionManager->can_command(s.Port_Name, s.sysid, s.compid);
     }
 
     // rewireRelayPort: disconnect from old port, connect to current port if available.
@@ -565,7 +544,7 @@ namespace remote_control {
             m_relayCurWiredPort[idx].clear();
         }
 
-        if (desired.isEmpty() || !m_availPorts.contains(desired)) return;
+        if (desired.isEmpty() || !m_connectionManager->is_enabled(desired)) return;
         if (m_relayCurWiredPort[idx] == desired) return; // already wired
 
         Generic_Port *newPort = nullptr;
@@ -631,7 +610,6 @@ namespace remote_control {
 
     void manager::renamePort(const QString &oldName, const QString &newName)
     {
-        for (QString &name : m_availPorts) if (name == oldName) name = newName;
         for (QString &name : m_relayCurWiredPort) if (name == oldName) name = newName;
         for (int index = 0; index < m_relaySettings.size(); ++index) {
             if (m_relaySettings[index].Port_Name != oldName) continue;
@@ -649,45 +627,54 @@ namespace remote_control {
         saveCommands();
     }
 
-    void manager::onPortsUpdated(const QStringList& ports)
+    QStringList manager::portNames() const
     {
-        m_availPorts = ports;
-        for (int i = 0; i < m_relayThreads.size(); ++i)
-            applyConnectability(i);
-
-        for (int i = 0; i < m_commandSettings.size(); ++i)
-            applyCommandConnectability(i);
+        return m_connectionManager ? m_connectionManager->get_names() : QStringList{};
     }
 
-    void manager::onSysidsUpdated(const QVector<uint8_t>& sysids)
+    QList<source_selection::Target> manager::availableTargets() const
     {
-        m_availSysids = sysids;
-        for (auto it = m_availCompids.begin(); it != m_availCompids.end(); ) {
-            if (!sysids.contains(it.key())) it = m_availCompids.erase(it);
-            else ++it;
+        return m_mavlink ? m_mavlink->sourceTargets() : QList<source_selection::Target>{};
+    }
+
+    // Complete only missing fields of a disabled output. A partial configuration
+    // must match one observed route, never a mixture of different vehicles.
+    static bool completeTarget(auto &settings, const QList<source_selection::Target> &targets)
+    {
+        if (settings.enabled || (settings.sysid && settings.compid != mavlink_enums::ALL &&
+                                 !settings.Port_Name.isEmpty())) return false;
+        for (const auto &target : targets) {
+            if (settings.sysid && settings.sysid != target.system) continue;
+            if (settings.compid != mavlink_enums::ALL && settings.compid != target.component) continue;
+            if (!settings.Port_Name.isEmpty() && settings.Port_Name != target.port) continue;
+            settings.sysid = target.system;
+            settings.compid = static_cast<mavlink_enums::mavlink_component_id>(target.component);
+            settings.Port_Name = target.port;
+            return true;
         }
-        for (int i = 0; i < m_relayThreads.size(); ++i)
-            applyConnectability(i);
-
-        for (int i = 0; i < m_commandSettings.size(); ++i)
-            applyCommandConnectability(i);
+        return false;
     }
 
-    void manager::onCompidsUpdated(uint8_t sysid,
-        const QVector<mavlink_enums::mavlink_component_id>& compids)
+    void manager::refreshTargets()
     {
-        m_availCompids[sysid] = compids;
-        for (int i = 0; i < m_relayThreads.size(); ++i) {
-            auto *th = m_relayThreads[i];
-            if (!th) continue;
-            if (th->currentSettings().sysid == sysid)
+        const auto targets = availableTargets();
+        bool changed = false;
+        for (int i = 0; i < relayCount(); ++i) {
+            auto settings = relaySettings(i);
+            if (!settings.auto_disabled && completeTarget(settings, targets)) {
+                updateRelaySettings(i, settings);
+                changed = true;
+            } else {
                 applyConnectability(i);
+            }
         }
-
-        for (int i = 0; i < m_commandSettings.size(); ++i) {
-            if (m_commandSettings[i].sysid == sysid)
-                applyCommandConnectability(i);
+        if (changed) saveRelays();
+        for (int i = 0; i < commandCount(); ++i) {
+            auto settings = commandSettings(i);
+            if (completeTarget(settings, targets)) updateCommandSettings(i, settings);
+            else applyCommandConnectability(i);
         }
+        emit targetsChanged();
     }
 
     void manager::setRelayUserEnabled(int idx, bool enabled)
@@ -704,29 +691,10 @@ namespace remote_control {
         applyConnectability(idx);
     }
 
-    void manager::rewireRelayPorts()
-    {
-        for (int i = 0; i < m_relayThreads.size(); ++i)
-            applyConnectability(i);
-    }
-
     bool manager::isRelayConnectable(int idx)
     {
         return checkRelayConnectable(idx);
     }
-
-    bool manager::isRelayUserEnabled(int idx)
-    {
-        if (idx < 0 || idx >= m_relayThreads.size()) return false;
-        auto *th = m_relayThreads.at(idx);
-        if (!th) return false;
-        JoystickRelaySettings s = th->currentSettings();
-        return s.enabled || s.auto_disabled;
-    }
-
-
-    // ---------------------------------------------------------------------------
-    // New per-relay accessors and mutators
 
     QString manager::relayName(int idx) const
     {
@@ -765,6 +733,8 @@ namespace remote_control {
         if (idx < 0 || idx >= m_relaySettings.size()) return;
         const JoystickRelaySettings prev = m_relaySettings.value(idx);
         JoystickRelaySettings next = s;
+        if (!next.auto_disabled && (!next.sysid || next.compid == mavlink_enums::ALL || next.Port_Name.isEmpty()))
+            completeTarget(next, availableTargets());
         if (next.uid.isEmpty()) next.uid = prev.uid;
         if (next.uid.isEmpty()) next.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
 
@@ -808,6 +778,7 @@ namespace remote_control {
                                         const QVector<QString>& vals)
     {
         JoystickRelaySettings settings = s;
+        if (!settings.auto_disabled) completeTarget(settings, availableTargets());
         if (settings.uid.isEmpty()) settings.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
 
         generic_thread_settings ts;
@@ -931,7 +902,10 @@ namespace remote_control {
             s.beginGroup(QString("relay/%1").arg(i));
             JoystickRelaySettings settings;
             settings.uid = s.value("uid", QString()).toString();
-            if (settings.uid.isEmpty()) settings.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            if (settings.uid.isEmpty()) {
+                s.endGroup();
+                continue;
+            }
             settings.Port_Name = s.value("Port_Name", QString()).toString();
             settings.msg_option = static_cast<JoystickRelaySettings::msg_opt>(s.value("msg_option", 0).toInt());
             settings.sysid = s.value("sysid", 0).toUInt();
@@ -1005,8 +979,8 @@ namespace remote_control {
     }
 
     void manager::addCommand(const JoystickCommandSettings& s) {
-        QMutexLocker locker(&m_commandMutex);
         JoystickCommandSettings settings = s;
+        completeTarget(settings, availableTargets());
         if (settings.uid.isEmpty()) settings.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
         m_commandSettings.append(settings);
         saveCommands();
@@ -1015,18 +989,19 @@ namespace remote_control {
     }
 
     void manager::removeCommand(int idx) {
-        QMutexLocker locker(&m_commandMutex);
         if (idx < 0 || idx >= m_commandSettings.size()) return;
         delete m_modeCatalogs.take(m_commandSettings[idx].uid);
         m_commandSettings.removeAt(idx);
+        refreshCommands();
         saveCommands();
         emit commandCountChanged();
     }
 
     void manager::updateCommandSettings(int idx, const JoystickCommandSettings& s) {
-        QMutexLocker locker(&m_commandMutex);
         if (idx < 0 || idx >= m_commandSettings.size()) return;
         m_commandSettings[idx] = s;
+        if (!s.sysid || s.compid == mavlink_enums::ALL || s.Port_Name.isEmpty())
+            completeTarget(m_commandSettings[idx], availableTargets());
         saveCommands();
         applyCommandConnectability(idx);
         commandModes(idx);
@@ -1035,18 +1010,14 @@ namespace remote_control {
     bool manager::isCommandConnectable(int idx) {
         if (idx < 0 || idx >= m_commandSettings.size()) return false;
         const auto& s = m_commandSettings[idx];
-        bool portOk = !s.Port_Name.isEmpty() && m_availPorts.contains(s.Port_Name) &&
-            (!m_connectionManager || m_connectionManager->is_enabled(s.Port_Name));
-        bool sysOk  = m_availSysids.contains(s.sysid);
-        bool compOk = m_availCompids.value(s.sysid).contains(s.compid);
-        return portOk && sysOk && compOk &&
-            (!m_connectionManager || m_connectionManager->can_command(s.Port_Name, s.sysid, s.compid));
+        return m_connectionManager && m_connectionManager->can_command(s.Port_Name, s.sysid, s.compid);
     }
 
     void manager::applyCommandConnectability(int idx) {
         if (idx < 0 || idx >= m_commandSettings.size()) return;
         emit commandStateChanged(idx, isCommandConnectable(idx));
         commandModes(idx);
+        refreshCommands();
     }
 
     // Helper to explicitly identify flight mode roles without relying on enum numerical order
@@ -1069,52 +1040,24 @@ namespace remote_control {
         }
     }
 
-    void manager::onRoleValueUpdated(int role, qreal value) {
-        bool isActive = value > 0.5;
-        
-        // Snapshot commands and states to avoid race conditions with the main thread
-        QVector<JoystickCommandSettings> cmdsSnapshot;
-        bool lastArm, lastTerminate;
-        QMap<int, bool> lastModes;
-        {
-            QMutexLocker locker(&m_commandMutex);
-            cmdsSnapshot = m_commandSettings;
-            lastArm = m_lastArmState;
-            lastTerminate = m_lastTerminateState;
-            lastModes = m_lastModeStates;
-        }
-
-        // Handle ARM/DISARM
-        if (role == channel::enums::ARM) {
-            if (isActive != lastArm) {
-                for (const auto& cmd : cmdsSnapshot) {
-                    sendArmDisarmCommand(cmd, isActive);
-                }
-                QMutexLocker locker(&m_commandMutex);
-                m_lastArmState = isActive;
-            }
-        } 
-        // Handle FLIGHT TERMINATION
-        else if (role == channel::enums::TERMINATE) {
-            if (isActive && !lastTerminate) { // Rising edge only
-                for (const auto& cmd : cmdsSnapshot) {
-                    sendFlightTerminationCommand(cmd);
-                }
-            }
-            // Always track the falling edge so it can reset the rising edge detector
-            QMutexLocker locker(&m_commandMutex);
-            m_lastTerminateState = isActive;
-        }
-        // Handle FLIGHT MODES
-        else if (isFlightModeRole(role)) {
-            bool lastState = lastModes.value(role, false);
-            if (isActive && !lastState) { // Rising edge only
-                for (const auto& cmd : cmdsSnapshot) {
-                    sendSetModeCommand(cmd, role);
-                }
-            }
-            QMutexLocker locker(&m_commandMutex);
-            m_lastModeStates[role] = isActive;
+    void manager::onRoleValueUpdated(int role, qreal value)
+    {
+        if (role != channel::enums::ARM && role != channel::enums::TERMINATE && !isFlightModeRole(role)) return;
+        const bool active = value > 0.5;
+        QMutexLocker lock(&m_commandMutex);
+        if (activeRoles_.value(role) == active) return;
+        activeRoles_[role] = active;
+        // Initial values and calibration changes seed edge detection only.
+        if (QThread::currentThread() != this) return;
+        const auto destinations = actions_.value(active ? role : -role);
+        lock.unlock();
+        thread_local mavlink_status_t status{};
+        for (const auto &d : destinations) {
+            const auto &c = d.command;
+            mavlink_message_t message{};
+            mavlink_msg_command_long_pack_status(d.fromSystem, d.fromComponent, &status, &message,
+                d.system, d.component, c.id, 0, c.p1, c.p2, c.p3, 0, 0, 0, 0);
+            emit commandPacket(d.connection, d.generation, message);
         }
     }
 
@@ -1139,7 +1082,7 @@ namespace remote_control {
             connect(catalog, &FlightModeDiscovery::sendCommand, this, [this](QString port,uint8_t sys,uint8_t comp,uint16_t command,float p1,float p2,float p3) {
                 return emit modeRequest(port,sys,static_cast<mavlink_enums::mavlink_component_id>(comp),command,p1,p2,p3);
             });
-            connect(catalog, &FlightModeDiscovery::changed, this, [this, uid=cmd.uid]() { emit commandModesChanged(uid); });
+            connect(catalog, &FlightModeDiscovery::changed, this, [this, uid=cmd.uid]() { refreshCommands(); emit commandModesChanged(uid); });
         }
         catalog->setTarget(cmd.Port_Name,m_connectionManager ? m_connectionManager->port_id(cmd.Port_Name) : 0,
             cmd.sysid,static_cast<uint8_t>(cmd.compid),cmd.enabled && isCommandConnectable(idx));
@@ -1149,25 +1092,59 @@ namespace remote_control {
         if(message.msgid!=MAVLINK_MSG_ID_HEARTBEAT && message.msgid!=MAVLINK_MSG_ID_AVAILABLE_MODES &&
             message.msgid!=MAVLINK_MSG_ID_CURRENT_MODE && message.msgid!=MAVLINK_MSG_ID_AVAILABLE_MODES_MONITOR)return;
         for (int i=0;i<m_commandSettings.size();++i) if (auto *catalog=commandModes(i)) catalog->observe(connection,message);
+        if (message.msgid == MAVLINK_MSG_ID_HEARTBEAT || message.msgid == MAVLINK_MSG_ID_AVAILABLE_MODES_MONITOR) refreshCommands();
     }
-    void manager::sendSetModeCommand(const JoystickCommandSettings& cmd, int role) {
-        if (!cmd.enabled) return;
-        int index=-1;for(int i=0;i<m_commandSettings.size();++i)if(m_commandSettings[i].uid==cmd.uid){index=i;break;}
-        auto *catalog=commandModes(index);if(!catalog)return;
-        const QString selected=cmd.setMode.modeKeys.value(role);
-        for(const auto &mode:catalog->modes()) {
-            if(mode.properties & MAV_MODE_PROPERTY_NOT_USER_SELECTABLE)continue;
-            const QString name=FlightModeDiscovery::name(mode);
-            const bool automatic = selected.isEmpty() && (name.compare(modeRoleName(role),Qt::CaseInsensitive)==0 ||
-                (role==channel::enums::RETURN_HOME && mode.standard_mode==MAV_STANDARD_MODE_SAFE_RECOVERY));
-            if(automatic || FlightModeDiscovery::key(mode)==selected){catalog->select(mode);return;}
+    // Resolve endpoint, source heartbeat and selectable modes on configuration or
+    // discovery changes. The input thread only sees immutable command parameters.
+    void manager::refreshCommands()
+    {
+        QHash<int, QVector<Destination>> actions;
+        for (int i = 0; i < m_commandSettings.size(); ++i) {
+            const auto &cmd = m_commandSettings.at(i);
+            const auto *catalog = m_modeCatalogs.value(cmd.uid);
+            if (!m_connectionManager || !cmd.enabled || !catalog || !catalog->canCommand() ||
+                !isCommandConnectable(i)) continue;
+            Generic_Port *port = nullptr;
+            if (!m_connectionManager->get_port(cmd.Port_Name, &port)) continue;
+            const auto id = m_connectionManager->port_id(cmd.Port_Name);
+            if (commandPorts_.value(id) != port) {
+                commandPorts_[id] = port;
+                connect(this, &manager::commandPacket, port,
+                        [port, id](quint64 connection, quint64 generation, mavlink_message_t packet) {
+                    if (connection != id || !port->property("active").toBool() ||
+                        generation != port->property("generation").toULongLong()) return;
+                    if (port->write_message(&packet) <= 0) return;
+                    mavlink_command_long_t sent{};
+                    mavlink_msg_command_long_decode(&packet, &sent);
+                    emit port->commandSent(id, sent.target_system, sent.target_component,
+                                           sent.command, sent.param1, sent.param2, sent.param3);
+                }, Qt::QueuedConnection);
+            }
+            auto add = [&](int edge, FlightModeDiscovery::Command command) {
+                actions[edge].append({id, port->property("generation").toULongLong(),
+                    uint8_t(kgroundcontrol_settings_.sysid), uint8_t(kgroundcontrol_settings_.compid),
+                    uint8_t(cmd.sysid), uint8_t(cmd.compid), command});
+            };
+            add(channel::enums::ARM, {MAV_CMD_COMPONENT_ARM_DISARM, 1, cmd.armDisarm.forceArm ? 21196.f : 0.f, 0});
+            add(-channel::enums::ARM, {MAV_CMD_COMPONENT_ARM_DISARM, 0, cmd.armDisarm.forceDisarm ? 21196.f : 0.f, 0});
+            add(channel::enums::TERMINATE, {MAV_CMD_DO_FLIGHTTERMINATION, 1, 0, 0});
+            if (!catalog->ready()) continue;
+            for (int role : flightModeRoles()) {
+                const auto selected = cmd.setMode.modeKeys.value(role);
+                for (const auto &mode : catalog->modes()) {
+                    if (mode.properties & MAV_MODE_PROPERTY_NOT_USER_SELECTABLE) continue;
+                    const bool automatic = selected.isEmpty() &&
+                        (FlightModeDiscovery::name(mode).compare(modeRoleName(role), Qt::CaseInsensitive) == 0 ||
+                         (role == channel::enums::RETURN_HOME && mode.standard_mode == MAV_STANDARD_MODE_SAFE_RECOVERY));
+                    if (automatic || FlightModeDiscovery::key(mode) == selected) {
+                        add(role, FlightModeDiscovery::modeCommand(mode));
+                        break;
+                    }
+                }
+            }
         }
-    }
-    void manager::sendArmDisarmCommand(const JoystickCommandSettings& cmd, bool active) {
-        if(cmd.enabled) emit armRequest(cmd.Port_Name,cmd.sysid,cmd.compid,active,active?cmd.armDisarm.forceArm:cmd.armDisarm.forceDisarm);
-    }
-    void manager::sendFlightTerminationCommand(const JoystickCommandSettings& cmd) {
-        if(cmd.enabled) emit terminationRequest(cmd.Port_Name,cmd.sysid,cmd.compid);
+        QMutexLocker lock(&m_commandMutex);
+        actions_.swap(actions);
     }
 
     void manager::saveCommands() {
@@ -1190,12 +1167,8 @@ namespace remote_control {
             s.beginGroup(QString("command/%1").arg(i));
             
             JoystickCommandSettings cs;
-            cs.load(s); 
-            
-            // Ensure it has a UID if loading an old/empty config
-            if (cs.uid.isEmpty()) cs.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
-            
-            m_commandSettings.append(cs);
+            cs.load(s);
+            if (!cs.uid.isEmpty()) m_commandSettings.append(cs);
             s.endGroup();
         }
         s.endGroup();
@@ -1207,6 +1180,7 @@ namespace remote_control {
         kgroundcontrol_settings_ = *kground_control_settings_in_;
         mutex->unlock();
 
+        refreshCommands();
         emit kgroundcontrol_settings_updated(kground_control_settings_in_);
     }
 
@@ -1219,11 +1193,15 @@ namespace remote_control {
     }
     qreal SharedRoleValues::getValue(int role) {
         QMutexLocker locker(&mutex);
-        return roleValues.value(role, 0.0);
+        return roleValues.value(role);
     }
     QMap<int, qreal> SharedRoleValues::getAllValues() {
         QMutexLocker locker(&mutex);
         return roleValues;
+    }
+    void SharedRoleValues::remove(int role) {
+        QMutexLocker locker(&mutex);
+        roleValues.remove(role);
     }
     void SharedRoleValues::reset() {
         QMutexLocker locker(&mutex);
@@ -1270,14 +1248,25 @@ namespace remote_control {
 
                     reverse = false;
 
-                    output_min = 1000.0;
-                    output_max = 2000.0;
+                    output_min = CalibrationEntry{}.output_min;
+                    output_max = CalibrationEntry{}.output_max;
                     output_deadzone = 0.0;
                 }
                 qreal settings::apply_calibration(qreal value) const
                 {
+                    if (!(max_val > min_val)) return 0;
                     if (reverse) return -map2map(qMax(qMin(value, max_val),min_val), min_val, max_val, -1.0, 1.0);
                     else return map2map(qMax(qMin(value, max_val),min_val), min_val, max_val, -1.0, 1.0);
+                }
+
+                qreal settings::map_output(qreal calibrated) const
+                {
+                    // Deadzone is a fraction of calibrated travel, independent of output units.
+                    const qreal d = std::clamp(output_deadzone, 0.0, 1.0);
+                    const qreal magnitude = std::abs(calibrated);
+                    const qreal v = magnitude <= d ? 0.0
+                        : std::copysign((magnitude - d) / (1.0 - d), calibrated);
+                    return map2map(v, -1.0, 1.0, output_min, output_max);
                 }
 
                 manager::manager(QObject* parent, int joystick_id, int axis_id)
@@ -1286,24 +1275,24 @@ namespace remote_control {
                     settings_.joystick_id = joystick_id;
                     settings_.axis_id = axis_id;
 
-                    QJoysticks *joysticks = (QJoysticks::getInstance());
-
-                    connect(joysticks, &QJoysticks::axisChanged, this, &manager::update_value, Qt::DirectConnection);
+                    lastAxis_ = QJoysticks::getInstance()->getAxis(joystick_id, axis_id);
                 }
                 void manager::fetch_update(void)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (settings_.is_source_configured())
                     {
-                        QJoysticks *joysticks = (QJoysticks::getInstance());
-                        update_value(settings_.joystick_id, settings_.axis_id, static_cast<qreal>(joysticks->getAxis(settings_.joystick_id, settings_.axis_id)));
+                        update_value(settings_.joystick_id, settings_.axis_id, lastAxis_);
                     }
                 }
                 void manager::update_value(const int joystick_id, const int axis_id, const qreal value)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     // debug logging to confirm events reach the manager
                     // qDebug() << "[remote_control::axis::manager] update_value" << joystick_id << axis_id << value;
 
                     if (!(settings_.is_source_configured() && settings_.joystick_id == joystick_id && settings_.axis_id == axis_id)) return;
+                    lastAxis_ = value;
                     if (in_calibration)
                     {
                         if (value > settings_.max_val) settings_.max_val = value;
@@ -1316,14 +1305,14 @@ namespace remote_control {
 
                     if (!in_calibration && settings_.is_target_configured())
                     {
-                        qreal mapped = map_value(value);
+                        const qreal mapped = settings_.map_output(calibrated);
                         emit assigned_value_updated(settings_.role, mapped);
-                        // Update shared role value
                         sharedRoleValues().setValue(static_cast<int>(settings_.role), mapped);
                     }
                 }
                 void manager::set_calibration_mode(bool enable)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (in_calibration == enable) return;
 
                     if (enable)
@@ -1332,15 +1321,19 @@ namespace remote_control {
                         settings_.max_val = -10;
                     }
                     in_calibration = enable;
+                    if (enable) sharedRoleValues().remove(static_cast<int>(settings_.role));
+                    else fetch_update();
                 }
                 void manager::reset_calibration(void)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     settings_.min_val = -1;
                     settings_.max_val = 1;
                     fetch_update();
                 }
                 void manager::reverse(bool reverse_)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (settings_.reverse != reverse_)
                     {
                         settings_.reverse = reverse_;
@@ -1350,6 +1343,7 @@ namespace remote_control {
 
                 void manager::set_calibration_values(qreal min, qreal max, bool reverse)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     settings_.min_val = min;
                     settings_.max_val = max;
                     settings_.reverse = reverse;
@@ -1358,6 +1352,7 @@ namespace remote_control {
 
                 void manager::set_output_values(qreal min, qreal max, qreal deadzone)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     settings_.output_min = min;
                     settings_.output_max = max;
                     settings_.output_deadzone = deadzone;
@@ -1366,41 +1361,30 @@ namespace remote_control {
 
                 qreal manager::output_min(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return settings_.output_min;
                 }
 
                 qreal manager::output_max(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return settings_.output_max;
                 }
 
                 qreal manager::output_deadzone(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return settings_.output_deadzone;
                 }
 
                 // helper that applies calibration then output scaling/deadzone
-                qreal manager::map_value(qreal raw) const
-                {
-                    // first apply calibration (min/max/reverse)
-                    qreal v = settings_.apply_calibration(raw);
-                    // apply deadzone
-                    qreal d = settings_.output_deadzone;
-                    if (qAbs(v) <= d) {
-                        v = 0.0;
-                    } else if (v > d) {
-                        v = map2map(v, d, 1.0, 0.0, 1.0);
-                    } else if (v < -d) {
-                        v = map2map(v, -d, -1.0, 0.0, -1.0);
-                    }
-                    // finally scale to output range
-                    return map2map(v, -1.0, 1.0, settings_.output_min, settings_.output_max);
-                }
                 void manager::set_role(int role_)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!QMetaEnum::fromType<channel::enums::role>().valueToKey(role_)) return; // invalid role
                     if (settings_.role != static_cast<channel::enums::role>(role_))
                     {
+                        sharedRoleValues().remove(static_cast<int>(settings_.role));
                         settings_.role = static_cast<channel::enums::role>(role_);
                         emit role_updated(role_);
                         fetch_update();
@@ -1408,9 +1392,11 @@ namespace remote_control {
                 }
                 void manager::unset_role(int role_)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!QMetaEnum::fromType<channel::enums::role>().valueToKey(role_)) return; // invalid role
                     if (settings_.role != channel::enums::UNUSED && settings_.role == static_cast<channel::enums::role>(role_))
                     {
+                        sharedRoleValues().remove(static_cast<int>(settings_.role));
                         settings_.role = channel::enums::UNUSED;
                         emit role_updated(settings_.role);
                         fetch_update();
@@ -1420,18 +1406,22 @@ namespace remote_control {
                 // accessors
                 int manager::role(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return static_cast<int>(settings_.role);
                 }
                 qreal manager::min_val(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return settings_.min_val;
                 }
                 qreal manager::max_val(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return settings_.max_val;
                 }
                 bool manager::reversed(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return settings_.reverse;
                 }
             } //namespace joystick
@@ -1476,26 +1466,19 @@ namespace remote_control {
                     settings_.joystick_id = joystick_id;
                     settings_.button_id = button_id;
 
-                    QJoysticks *joysticks = (QJoysticks::getInstance());
-
-                    connect(joysticks, &QJoysticks::buttonChanged, this, &manager::update_value, Qt::DirectConnection);
+                    prev_pressed_ = QJoysticks::getInstance()->getButton(joystick_id, button_id);
                 }
                 void manager::fetch_update(void)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (settings_.is_source_configured())
                     {
-                        QJoysticks *joysticks = (QJoysticks::getInstance());
-                        bool pressed = joysticks->getButton(settings_.joystick_id, settings_.button_id);
-                        // Pre-seed prev_pressed_ with the current physical state before calling
-                        // update_value.  This prevents a spurious rising-edge being detected
-                        // during initialisation / seed calls (e.g. when the joystick is already
-                        // held at startup), which would otherwise silently advance cyclic_state_.
-                        prev_pressed_ = pressed;
-                        update_value(settings_.joystick_id, settings_.button_id, pressed);
+                        update_value(settings_.joystick_id, settings_.button_id, prev_pressed_);
                     }
                 }
                 void manager::update_value(const int joystick_id, const int button_id, const bool pressed)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!(settings_.is_source_configured() &&
                         settings_.joystick_id == joystick_id &&
                         settings_.button_id == button_id))
@@ -1529,7 +1512,6 @@ namespace remote_control {
 
                     const qreal raw = pressed ? 1.0 : -1.0;
                     emit unassigned_value_updated(raw);
-                    sharedRawValues().setButtonValue(joystick_id, button_id, raw);
                     if (settings_.is_target_configured()) {
                         emit assigned_value_updated(settings_.role, value);
                         sharedRoleValues().setValue(static_cast<int>(settings_.role), value);
@@ -1537,9 +1519,11 @@ namespace remote_control {
                 }
                 void manager::set_role(int role_)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!QMetaEnum::fromType<channel::enums::role>().valueToKey(role_)) return; // invalid role
                     if (settings_.role != static_cast<channel::enums::role>(role_))
                     {
+                        sharedRoleValues().remove(static_cast<int>(settings_.role));
                         settings_.role = static_cast<channel::enums::role>(role_);
                         emit role_updated(role_);
                         fetch_update();
@@ -1547,9 +1531,11 @@ namespace remote_control {
                 }
                 void manager::unset_role(int role_)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!QMetaEnum::fromType<channel::enums::role>().valueToKey(role_)) return; // invalid role
                     if (settings_.role != channel::enums::UNUSED && settings_.role == static_cast<channel::enums::role>(role_))
                     {
+                        sharedRoleValues().remove(static_cast<int>(settings_.role));
                         settings_.role = channel::enums::UNUSED;
                         emit role_updated(settings_.role);
                         fetch_update();
@@ -1558,11 +1544,13 @@ namespace remote_control {
 
                 int manager::role(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return static_cast<int>(settings_.role);
                 }
 
                 void manager::set_output_values(double min, double max)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     settings_.output_min = min;
                     settings_.output_max = max;
                     toggle_state_ = false;
@@ -1571,6 +1559,7 @@ namespace remote_control {
 
                 void manager::set_mode(int mode)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     settings_.mode = mode;
                     toggle_state_  = false;
                     cyclic_state_  = settings_.cyclic_initial;
@@ -1579,6 +1568,7 @@ namespace remote_control {
 
                 void manager::set_cyclic_params(double step, double initial)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     settings_.cyclic_step    = step;
                     settings_.cyclic_initial = initial;
                     cyclic_state_            = initial;
@@ -1586,6 +1576,7 @@ namespace remote_control {
 
                 void manager::reset_output_settings(void)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     settings_.output_min     = 0.0;
                     settings_.output_max     = 1.0;
                     settings_.mode           = 0;
@@ -1630,12 +1621,12 @@ namespace remote_control {
                     settings_.joystick_id = joystick_id_;
                     settings_.pov_id = pov_id_;
 
-                    QJoysticks *joysticks = QJoysticks::getInstance();
-                    connect(joysticks, &QJoysticks::povChanged, this, &manager::update_value, Qt::DirectConnection);
+
                 }
 
                 void manager::fetch_update(void)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (settings_.is_source_configured())
                         update_value(settings_.joystick_id, settings_.pov_id,
                                     sharedRawValues().getPovValue(settings_.joystick_id, settings_.pov_id));
@@ -1643,11 +1634,13 @@ namespace remote_control {
 
                 void manager::update_value(const int joystick_id, const int pov_id, const qreal angle)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!(settings_.is_source_configured() &&
                         settings_.joystick_id == joystick_id &&
                         settings_.pov_id == pov_id))
                         return;
 
+                    sharedRawValues().setPovValue(joystick_id, pov_id, angle);
                     emit unassigned_value_updated(angle);
                     if (settings_.is_target_configured()) {
                         emit assigned_value_updated(static_cast<int>(settings_.role), angle);
@@ -1657,9 +1650,11 @@ namespace remote_control {
 
                 void manager::set_role(int role_)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!QMetaEnum::fromType<channel::enums::role>().valueToKey(role_)) return; // invalid role
                     if (settings_.role != static_cast<channel::enums::role>(role_))
                     {
+                        sharedRoleValues().remove(static_cast<int>(settings_.role));
                         settings_.role = static_cast<channel::enums::role>(role_);
                         emit role_updated(role_);
                         fetch_update();
@@ -1668,10 +1663,12 @@ namespace remote_control {
 
                 void manager::unset_role(int role_)
                 {
+                    QMutexLocker guard(&inputMutex_);
                     if (!QMetaEnum::fromType<channel::enums::role>().valueToKey(role_)) return; // invalid role
                     if (settings_.role != channel::enums::UNUSED &&
                         settings_.role == static_cast<channel::enums::role>(role_))
                     {
+                        sharedRoleValues().remove(static_cast<int>(settings_.role));
                         settings_.role = channel::enums::UNUSED;
                         emit role_updated(static_cast<int>(settings_.role));
                         fetch_update();
@@ -1680,6 +1677,7 @@ namespace remote_control {
 
                 int manager::role(void) const
                 {
+                    QMutexLocker guard(&inputMutex_);
                     return static_cast<int>(settings_.role);
                 }
             } // namespace joystick
@@ -1689,35 +1687,20 @@ namespace remote_control {
     manager::manager(QObject* parent, generic_thread_settings *new_settings, kgroundcontrol_settings *kground_control_settings_in)
         : generic_thread(parent, new_settings)
     {
-        connect(this, &manager::roleValueUpdated, this, &manager::onRoleValueUpdated, Qt::QueuedConnection);
+        connect(this, &manager::roleValueUpdated, this, &manager::onRoleValueUpdated, Qt::DirectConnection);
         // register globally so UI can attach
         set_global_manager(this);
 
         update_kgroundcontrol_settings(kground_control_settings_in);
 
-        // Capture device list and load calibration HERE (main thread) so that
-        // run() never has to call QJoysticks methods that access m_devices directly.
-        QJoysticks *js = QJoysticks::getInstance();
-        if (js) {
-            m_initialDevices = js->inputDevices();
-            for (QJoystickDevice *dev : m_initialDevices)
-                if (dev) js->loadCalibration(dev->hardwareId);
-        }
-
-        // start thread automatically so callers don't need to remember
-        this->start();
-    }
-
-    QStringList manager::deviceNames() const
-    {
-        QJoysticks *js = QJoysticks::getInstance();
-        return js ? js->deviceNames() : QStringList();
-    }
-
-    int manager::deviceCount() const
-    {
-        QJoysticks *js = QJoysticks::getInstance();
-        return js ? js->count() : 0;
+        auto *js = QJoysticks::getInstance();
+        sdl_ = js->sdlJoysticks();
+        connect(js, &QJoysticks::countChanged, this, &manager::refreshDevices);
+        refreshDevices();
+        loadRelays();
+        loadCommands();
+        QTimer::singleShot(0, this, &manager::relaysReady);
+        start(QThread::HighPriority);
     }
 
     void manager::applyDeviceCalibration(const QString &hardwareId)
@@ -1745,130 +1728,120 @@ namespace remote_control {
                 if (role > 0) button->set_role(role);
                 else button->unset_role(button->role());
             }
+            for (auto *pov : m_povManagers) {
+                if (pov->joystick_id() != device->id) continue;
+                pov->set_role(qMax(0, device->povRole.value(pov->pov_id(), 0)));
+            }
         }
     }
 
-    void manager::run(void)
+    void manager::refreshDevices()
     {
-        qDebug() << "[remote_control::manager] starting background setup";
-
-        // Ensure joystick subsystem is running and devices are enumerated
-        QJoysticks *joysticks = QJoysticks::getInstance();
-        if (!joysticks) {
-            qWarning() << "[remote_control::manager] cannot get QJoysticks instance";
-            return;
-        }
-
-        // QJoysticks was already initialised on the main thread (KGroundControl ctor
-        // called getInstance() + updateInterfaces()).  Do NOT call updateInterfaces()
-        // here — it would race with the main-thread SDL timer that also calls it.
-
-        // track raw values centrally and inform listeners; this removes need for
-        // any UI component to talk directly to QJoysticks.
-        connect(joysticks, &QJoysticks::axisChanged, this,
-                [this](int js, int ax, qreal val){
-                    // store and broadcast raw axis value
-                    sharedRawValues().setAxisValue(js, ax, val);
-                    emit rawAxisValueUpdated(js, ax, val);
-                }, Qt::QueuedConnection);
-        connect(joysticks, &QJoysticks::buttonChanged, this,
-                [this](int js, int b, bool pressed){
-                    qreal v = pressed ? 1.0 : -1.0;
-                    sharedRawValues().setButtonValue(js, b, v);
-                    emit rawButtonValueUpdated(js, b, v);
-                }, Qt::QueuedConnection);
-        connect(joysticks, &QJoysticks::povChanged, this,
-                [this](int js, int pov, qreal angle){
-                    sharedRawValues().setPovValue(js, pov, angle);
-                    emit rawPovValueUpdated(js, pov, angle);
-                }, Qt::QueuedConnection);
-
-
-        // Load per-device calibration and mapping from QSettings.
-        // Use m_initialDevices (captured on the main thread in constructor) so we
-        // never call QJoysticks::inputDevices() from the background thread.
-        // loadCalibration() was also called on the main thread in constructor,
-        // but call again here (idempotent) in case the list was empty at ctor time.
-        const QList<QJoystickDevice*> &devices = m_initialDevices;
-        if (devices.isEmpty()) {
-            qWarning() << "[remote_control::manager] no joystick devices found at startup";
-        }
-        // (loadCalibration already called in constructor on main thread)
-
-        // Create managers for EVERY axis and EVERY button on every device so that
-        // unassigned_value_updated is always available for the UI regardless of role
-        // assignment state.  Role is set only when saved configuration says so.
-        for (int i = 0; i < devices.count(); ++i) {
-            QJoystickDevice *dev = devices.at(i);
-            if (!dev) continue;
-            int nAxes    = dev->axes.count();
-            int nButtons = dev->buttons.count();
-            // axes
-            for (int a = 0; a < nAxes; ++a) {
-                auto *mgr = new channel::axis::joystick::manager(nullptr, dev->id, a);
-                if (a < dev->axisCalibration.count()) {
-                    const CalibrationEntry &c = dev->axisCalibration.at(a);
-                    mgr->set_calibration_values(c.raw_min, c.raw_max, c.invert);
-                    mgr->set_output_values(c.output_min, c.output_max, c.output_deadzone);
-                    if (c.mapped_role > 0) mgr->set_role(c.mapped_role);
-                }
-                mgr->fetch_update();
-                m_axisManagers.append(mgr);
-                subscribeAxisManager(mgr);
+        auto *js = QJoysticks::getInstance();
+        QMutexLocker lock(&devicesMutex_);
+        auto retire = [](auto &channels, int id) {
+            for (int i = channels.size() - 1; i >= 0; --i) {
+                if (channels[i]->joystick_id() != id) continue;
+                auto *channel = channels.takeAt(i);
+                channel->disconnect();
+                channel->deleteLater();
             }
-            // buttons
-            for (int b = 0; b < nButtons; ++b) {
-                auto *bm = new channel::button::joystick::manager(nullptr, dev->id, b);
-                if (b < dev->buttonRole.count()) {
-                    int role = dev->buttonRole.at(b);
-                    if (role > 0) bm->set_role(role);
+        };
+        const auto inputs = js->inputDevices();
+        for (auto it = devices_.begin(); it != devices_.end();) {
+            const auto *dev = inputs.value(it->id);
+            if (dev && dev->instanceID == it.key() && !dev->blacklisted) { ++it; continue; }
+            retire(m_axisManagers, it->id);
+            retire(m_buttonManagers, it->id);
+            retire(m_povManagers, it->id);
+            it = devices_.erase(it);
+        }
+        sharedRoleValues().reset();
+        for (auto *dev : inputs) {
+            if (dev->blacklisted) continue;
+            if (!devices_.contains(dev->instanceID)) {
+                js->loadCalibration(dev->hardwareId);
+                auto &channels = devices_[dev->instanceID];
+                channels.id = dev->id;
+                auto *handle = SDL_JoystickFromInstanceID(dev->instanceID);
+                if (!handle) continue;
+                for (int i = 0; i < dev->axes.size(); ++i) {
+                    dev->axes[i] = SDL_JoystickGetAxis(handle, i) / 32767.0;
+                    channels.axes.append(ensureAxisManager(dev->id, i));
                 }
-                if (b < dev->buttonCalibration.count()) {
-                    const auto &bc = dev->buttonCalibration.at(b);
-                    bm->set_output_values(bc.output_min, bc.output_max);
-                    bm->set_cyclic_params(bc.cyclic_step, bc.cyclic_initial); // before set_mode so cyclic_state_ is seeded correctly
-                    bm->set_mode(bc.mode);
+                for (int i = 0; i < dev->buttons.size(); ++i) {
+                    dev->buttons[i] = SDL_JoystickGetButton(handle, i);
+                    channels.buttons.append(ensureButtonManager(dev->id, i));
                 }
-                bm->fetch_update();
-                m_buttonManagers.append(bm);
-                subscribeButtonManager(bm);
-            }
-            // pov hats
-            int nPovs = dev->povs.count();
-            for (int p = 0; p < nPovs; ++p) {
-                auto *pm = new channel::pov::joystick::manager(nullptr, dev->id, p);
-                if (p < dev->povRole.count()) {
-                    int role = dev->povRole.at(p);
-                    if (role > 0) pm->set_role(role);
+                for (int i = 0; i < dev->povs.size(); ++i) {
+                    sharedRawValues().setPovValue(dev->id, i, SDL_Joysticks::hatAngle(SDL_JoystickGetHat(handle, i)));
+                    channels.hats.append(ensurePovManager(dev->id, i));
                 }
-                pm->fetch_update();
-                m_povManagers.append(pm);
-                subscribePovManager(pm);
             }
         }
+        for (auto *m : m_axisManagers) m->fetch_update();
+        for (auto *m : m_buttonManagers) m->fetch_update();
+        for (auto *m : m_povManagers) m->fetch_update();
+        emitRoleAssignmentsChanged();
+    }
 
-        loadRelays();
-        loadCommands();
-        emit relaysReady();
+    static int SDLCALL wakeJoystick(void *context, SDL_Event *event)
+    {
+        if (event->type >= SDL_JOYAXISMOTION && event->type <= SDL_JOYDEVICEREMOVED) {
+            auto *wake = static_cast<QSemaphore *>(context);
+            if (!wake->available()) wake->release();
+        }
+        return 1;
+    }
 
-        qDebug() << "[remote_control::manager] background setup complete. relays:" << m_relayThreads.size();
+    void manager::run()
+    {
+        QSemaphore wake;
+        SDL_AddEventWatch(wakeJoystick, &wake);
+        SDL_Event batch[64];
+        while (!isInterruptionRequested()) {
+            SDL_JoystickUpdate();
+            const int count = SDL_PeepEvents(batch, 64, SDL_GETEVENT, SDL_JOYAXISMOTION, SDL_JOYDEVICEREMOVED);
+            for (int i = 0; i < count; ++i) {
+                const SDL_Event event = batch[i];
+                if (event.type != SDL_JOYAXISMOTION)
+                    QMetaObject::invokeMethod(sdl_, [sdl = sdl_, event] { sdl->publish(event); }, Qt::QueuedConnection);
 
-        // manager thread can now idle; keep it alive to own child objects until app exit
-        // and process queued signals.  The individual axis/button managers already
-        // subscribe to QJoysticks directly, so we no longer need to mirror updates
-        // through this helper.
-        exec();
-
-        // exec() returned — event loop stopped. Background cleanup is complete.
-        // QJoysticks is owned by the main thread (created in KGroundControl ctor)
-        // and is destroyed there after this thread has fully exited.
+                QMutexLocker lock(&devicesMutex_);
+                const auto it = devices_.constFind(event.jdevice.which);
+                if (it == devices_.cend()) continue;
+                switch (event.type) {
+                case SDL_JOYAXISMOTION:
+                    if (auto *m = it->axes.value(event.jaxis.axis))
+                        m->update_value(it->id, event.jaxis.axis, event.jaxis.value / 32767.0);
+                    break;
+                case SDL_JOYBUTTONDOWN:
+                case SDL_JOYBUTTONUP:
+                    if (auto *m = it->buttons.value(event.jbutton.button))
+                        m->update_value(it->id, event.jbutton.button, event.type == SDL_JOYBUTTONDOWN);
+                    break;
+                case SDL_JOYHATMOTION:
+                    if (auto *m = it->hats.value(event.jhat.hat)) {
+                        const int angle = SDL_Joysticks::hatAngle(event.jhat.value);
+                        m->update_value(it->id, event.jhat.hat, angle);
+                        emit rawPovValueUpdated(it->id, event.jhat.hat, angle);
+                    }
+                    break;
+                case SDL_JOYDEVICEREMOVED:
+                    sharedRoleValues().reset();
+                    break;
+                }
+            }
+            // Drivers without asynchronous notifications need an explicit update.
+            if (count < 64) wake.tryAcquire(1, SDL_NumJoysticks() ? 1 : 25);
+        }
+        SDL_DelEventWatch(wakeJoystick, &wake);
     }
 
     manager::~manager()
     {
         // ask thread to exit and wait for it
         requestInterruption();
-        quit();                  // stop the event loop we started in run()
         wait();
 
         // clean up relay threads
@@ -1890,7 +1863,10 @@ namespace remote_control {
         m_povManagers.clear();
 
         // clear global pointer if it pointed to this
-        if (global_manager() == this) set_global_manager(nullptr);
+        if (global_manager() == this) {
+            sharedRoleValues().reset();
+            set_global_manager(nullptr);
+        }
     }
 
     // ensure a manager exists for the given axis; returns existing or newly created

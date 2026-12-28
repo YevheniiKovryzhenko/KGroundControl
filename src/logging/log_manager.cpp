@@ -195,6 +195,8 @@ QString sanitize_topic_component(const QString& input)
     return out;
 }
 
+// One ULog stream per port and direction. Declare the known MAVLink formats
+// before the first sample so new message types can appear during a session.
 class ulog_stream_writer {
 public:
     bool open(const QString& file_path)
@@ -523,6 +525,13 @@ void log_manager::enqueue_record(packet_record&& record)
 {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        // Never block device I/O on disk throughput.
+        const size_t cost = sizeof(packet_record) + record.raw_bytes.size();
+        if (queued_bytes_ + cost > 8 * 1024 * 1024) {
+            ++dropped_;
+            return;
+        }
+        queued_bytes_ += cost;
         queue_.push_back(std::move(record));
     }
     state_cv_.notify_one();
@@ -545,30 +554,22 @@ void log_manager::log_outgoing_bytes(const QString& port_name, const QByteArray&
     if (!enabled_fast_.load(std::memory_order_acquire)) return;
     if (bytes.isEmpty()) return;
 
-    QVector<mavlink_message_t> parsed_messages;
-    {
-        QMutexLocker locker(&outgoing_parse_mutex_);
-        mavlink_status_t& parse_status = outgoing_parse_status_[port_name];
-        mavlink_message_t parsed{};
-
-        for (const char b : bytes) {
-            const bool got = static_cast<bool>(mavlink_parse_char(MAVLINK_COMM_0,
-                                                                  static_cast<uint8_t>(b),
-                                                                  &parsed,
-                                                                  &parse_status));
-            if (got) {
-                parsed_messages.push_back(parsed);
-            }
-        }
-    }
-
-    for (const auto& msg : parsed_messages) {
-        log_outgoing_message(port_name, msg);
-    }
+    packet_record record;
+    record.timestamp_us = uint64_t(QDateTime::currentMSecsSinceEpoch()) * 1000;
+    record.port_name = port_name;
+    record.raw_bytes = bytes;
+    enqueue_record(std::move(record));
 }
 
 void log_manager::writer_loop()
 {
+    // Raw writes may split frames across calls. Each output port needs its own
+    // parser state so interleaved writes cannot splice two streams together.
+    struct Parser {
+        mavlink_message_t frame{};
+        mavlink_status_t status{};
+    };
+    QHash<QString, Parser> parsers;
     std::map<QString, std::unique_ptr<ulog_stream_writer>> writers;
     QString session_name;
     QString session_dir;
@@ -623,13 +624,19 @@ void log_manager::writer_loop()
 
         rotate_requested_ = false;
         config_dirty_ = false;
+        // Take ownership of the batch, then release the producer lock before
+        // parsing outgoing frames, rotating files or waiting for disk I/O.
         queue_.swap(local_queue);
-
+        queued_bytes_ = 0;
+        const auto dropped = dropped_;
+        dropped_ = 0;
         lock.unlock();
+        if (dropped) qWarning() << "Log queue full, dropped records:" << dropped;
         if (local_stop && local_queue.empty()) {
             break;
         }
 
+        if (!local_enabled || local_rotate) parsers.clear();
         if (!local_enabled) {
             if (!writers.empty()) {
                 close_all_writers();
@@ -651,7 +658,23 @@ void log_manager::writer_loop()
         }
 
         for (const auto& rec : local_queue) {
-            if (!write_record(rec)) {
+            bool ok = true;
+            if (rec.raw_bytes.isEmpty()) {
+                ok = write_record(rec);
+            } else {
+                // Maintain independent framing for interleaved, fragmented ports.
+                auto &parser = parsers[rec.port_name];
+                mavlink_message_t message{};
+                mavlink_status_t status{};
+                for (const auto byte : rec.raw_bytes) {
+                    if (mavlink_frame_char_buffer(&parser.frame, &parser.status, uint8_t(byte),
+                                                  &message, &status) != MAVLINK_FRAMING_OK) continue;
+                    auto parsed = make_record(io_direction::outgoing, rec.port_name, message);
+                    parsed.timestamp_us = rec.timestamp_us;
+                    if (!(ok = write_record(parsed))) break;
+                }
+            }
+            if (!ok) {
                 close_all_writers();
                 session_name.clear();
                 session_dir.clear();

@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *    Copyright (C) 2024  Yevhenii Kovryzhenko. All rights reserved.
+ *    Copyright (C) 2025  Yevhenii Kovryzhenko. All rights reserved.
  *
  *    This program is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU Affero General Public License as published by
@@ -32,40 +32,50 @@
  *
  ****************************************************************************/
 
-#ifndef RELAYDIALOG_H
-#define RELAYDIALOG_H
+#ifndef THREADS_H
+#define THREADS_H
 
-#include <QDialog>
+#include <QMutex>
+#include <QThread>
+#include <chrono>
+#include <thread>
 
-namespace Ui {
-class RelayDialog;
-}
+#include "general/settings.h"
 
-class RelayDialog : public QDialog
+// Shared thread settings and runtime priority changes for port and relay workers.
+class generic_thread : public QThread
 {
     Q_OBJECT
 
 public:
-    void rename_port(const QString &oldName, const QString &newName);
-    explicit RelayDialog(QWidget *parent, QString src_port_name, QVector<QString> available_port_names);
-    ~RelayDialog();
-    void set_selected_ports(const QVector<QString> &ports);
+    generic_thread(QObject* parent, generic_thread_settings* settings_in_);
+    ~generic_thread();
+
+    void save_settings(QSettings &qsettings);
+    void load_settings(QSettings &qsettings);
 
 public slots:
-    void update_ports(QVector<QString> ports);
+    void update_settings(generic_thread_settings* settings_in_);
 
-signals:
-    bool selected_items(QString &src_port_name, QVector<QString> &available_port_names);
+    QString get_settings_QString(void);
 
-private slots:
-
-    void on_accept_reject_bar_accepted();
-
-    void on_accept_reject_bar_rejected();
-
-private:
-    Ui::RelayDialog *ui;
-    QString port_name;
+protected:
+    QMutex* mutex;
+    generic_thread_settings generic_thread_settings_;
 };
 
-#endif // RELAYDIALOG_H
+// Anchor ticks to a monotonic clock. Skip missed periods instead of bursting.
+class StreamClock {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next_ = Clock::now();
+public:
+    void wait(unsigned hz) {
+        const auto period = std::chrono::nanoseconds(1000000000LL / hz);
+        next_ += period;
+        const auto now = Clock::now();
+        if (next_ <= now) next_ += period * (1 + (now - next_) / period);
+        std::this_thread::sleep_until(next_);
+    }
+};
+
+#endif // THREADS_H
