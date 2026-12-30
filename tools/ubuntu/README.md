@@ -1,9 +1,9 @@
 # Native Qt SDK for Ubuntu
 
-The installer defaults to Qt **6.12.0**, static release libraries, and `$HOME/Qt/Static/v6.12.0/install`. Run from the directory containing the script as your normal user.
+The installer defaults to Qt **6.12.1**, static release libraries, and `$HOME/Qt/Static/v6.12.1/install`. Run from the directory containing the script as your normal user.
 
 ```bash
-installer=./install.sh # Use ./install_Qt.sh in KGroundControl.
+installer=./install_Qt.sh
 bash "$installer"
 # For unattended use, after reviewing Qt's open-source license terms:
 bash "$installer" -y
@@ -42,10 +42,10 @@ After installation a generated consumer project configures and links Core, Gui, 
 Select the SDK explicitly when configuring a fresh CMake build directory:
 
 ```bash
-cmake -S /path/to/project -B /path/to/project/build-qt-6.12.0 \
+cmake -S /path/to/project -B /path/to/project/build-qt-6.12.1 \
   -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="$HOME/Qt/Static/v6.12.0/install"
-cmake --build /path/to/project/build-qt-6.12.0 --parallel 8
+  -DCMAKE_PREFIX_PATH="$HOME/Qt/Static/v6.12.1/install"
+cmake --build /path/to/project/build-qt-6.12.1 --parallel 8
 ```
 
 Projects with custom Qt discovery may require their own SDK selection setting. The same installation can be reused across projects with compatible toolchains.
@@ -55,3 +55,25 @@ Projects with custom Qt discovery may require their own SDK selection setting. T
 - [Qt Linux dependencies](https://doc.qt.io/qt-6/linux-requirements.html)
 - [Building Qt from Git](https://wiki.qt.io/Building_Qt_6_from_Git)
 - [Qt configure options](https://doc.qt.io/qt-6/configure-options.html)
+
+## Portable Linux and Windows cross SDKs
+
+Use `install_Qt.sh` for a Linux SDK and `install_windows.sh` for a Windows x64 SDK hosted on Ubuntu. Keep the two scripts and `toolchain-mingw64.cmake` together. Both default to static Qt 6.12.1. Windows builds use `~/Qt/Win64-Static/v6.12.1/install`, or `Win64-Shared` with `--shared`. Native paths remain unchanged.
+
+```bash
+# Build, package, reinstall and link a consumer
+./install_Qt.sh --jobs 8
+./install_windows.sh --jobs 8 --package-out "$HOME/Qt/packages"
+
+# Prepare another compatible Ubuntu x64 machine, then choose one import method
+./install_windows.sh --deps-only
+./install_windows.sh --no-deps --from-package /media/sdk/Qt-6.12.1-Win64Cross-LinuxHost-Static.tar.zst
+# Alternatively, run just the self-contained installer on a prepared machine
+bash /media/sdk/Qt-6.12.1-Win64Cross-LinuxHost-Static.run --root "$HOME/other-Qt"
+```
+
+The default output directory is `packages/` beside `install/`. Native names start with `Qt-6.12.1-Linux-x64`. The archive uses zstd when available and xz otherwise. Transfer the matching `.sha256` file for automatic verification. The standalone installer embeds its own checksum. Only import trusted artifacts, since verification runs SDK tools. Use matching `--version` and `--shared` flags when importing archives. Choose a fresh root or relocate an existing installation first. Package imports skip source checkout, compilation and source cleanup. Staging is temporary. Source builds preserve archives when removing build and checkout directories.
+
+The cross installer selects the POSIX MinGW compilers explicitly. It searches native Static then Shared SDKs for a matching moc version. Pass `--install-host` to build the full native SDK if missing. Otherwise it bootstraps qtbase host tools. For QML and other add-ons requiring additional host tools, prepare the full matching native SDK first. The cross archive includes the selected Linux host installation under `install/host`. Match its Ubuntu dependencies on the destination. The cross SDK targets x86-64-v3 and uses Windows Schannel. The static consumer check inspects PE imports with MinGW objdump. Shared SDKs require deployment of shared libraries.
+
+For a CMake consumer set `CMAKE_TOOLCHAIN_FILE` to the installed `toolchain-mingw64.cmake` and `CMAKE_PREFIX_PATH` to its directory. KGroundControl provides `Release (Windows-Cross)` and `MinSizeRel (Windows-Cross)` presets for the default static layout.

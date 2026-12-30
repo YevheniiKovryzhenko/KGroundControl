@@ -32,6 +32,23 @@
       }
     },
     {
+      "name": "windows-cross-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "FORCE_QT_STATIC": true,
+        "BUILD_SHARED_LIBS": false,
+        "CMAKE_TOOLCHAIN_FILE": "$env{HOME}/Qt/Win64-Static/v6.12.1/install/toolchain-mingw64.cmake",
+        "CMAKE_PREFIX_PATH": "$env{HOME}/Qt/Win64-Static/v6.12.1/install",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true
+      }
+    },
+    {
       "name": "Debug (Windows)",
       "inherits": [
         "windows-base"
@@ -102,6 +119,22 @@
         "CMAKE_BUILD_TYPE": "Release"
       },
       "description": "Speed-focused optimization, link-time optimization, and deployment package."
+    },
+    {
+      "name": "Release (Windows-Cross)",
+      "inherits": "windows-cross-base",
+      "binaryDir": "${sourceDir}/build/windows-cross/Release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "MinSizeRel (Windows-Cross)",
+      "inherits": "windows-cross-base",
+      "binaryDir": "${sourceDir}/build/windows-cross/MinSizeRel",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel"
+      }
     }
   ],
   "buildPresets": [
@@ -176,6 +209,24 @@
       },
       "displayName": "Release (Speed Optimized)",
       "description": "Speed-focused optimization, link-time optimization, and deployment package."
+    },
+    {
+      "name": "Release (Windows-Cross)",
+      "configurePreset": "Release (Windows-Cross)",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "MinSizeRel (Windows-Cross)",
+      "configurePreset": "MinSizeRel (Windows-Cross)",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
     }
   ]
 }

@@ -365,37 +365,36 @@ target_link_libraries(KGroundControl PRIVATE ulog_cpp)
 target_include_directories(KGroundControl PRIVATE ${ulog_cpp_SOURCE_DIR}/include)
 
 # Static Qt build additional libraries
-if(FORCE_QT_STATIC OR QT_STATIC_BUILD)
-    if(WIN32 AND MSVC)
-        # Link against required Windows system libraries for static builds
-        target_link_libraries(KGroundControl PRIVATE
-            # Core Windows libraries
-            kernel32.lib
-            user32.lib
-            gdi32.lib
-            winspool.lib
-            shell32.lib
-            ole32.lib
-            oleaut32.lib
-            uuid.lib
-            comdlg32.lib
-            advapi32.lib
-            # Network and communication
-            ws2_32.lib
-            wsock32.lib
-            # Multimedia and UI
-            winmm.lib
-            imm32.lib
-            # Additional system libraries
-            version.lib
-            dwmapi.lib
-            uxtheme.lib
-            # Cryptography
-            crypt32.lib
-            # ODBC (for Qt SQL if needed)
-            odbc32.lib
-            odbccp32.lib
-        )
+if(MINGW)
+    target_link_options(KGroundControl PRIVATE
+        "$<${_kgc_optimized}:-static;-static-libgcc;-static-libstdc++;-mwindows>")
+    # windres resolves ICON files relative to its working directory or include path.
+    target_include_directories(KGroundControl PRIVATE
+        "$<$<COMPILE_LANGUAGE:RC>:${CMAKE_CURRENT_SOURCE_DIR}/resources/Images/Logo>")
+endif()
+
+if(WIN32 AND QT_STATIC_BUILD)
+    target_link_libraries(KGroundControl PRIVATE
+        kernel32 user32 gdi32 winspool shell32 ole32 oleaut32 uuid comdlg32 advapi32
+        ws2_32 wsock32 winmm imm32 setupapi version dwmapi uxtheme crypt32 odbc32 odbccp32)
+    if(QT_VERSION_MAJOR EQUAL 6)
+        foreach(_plugin Qt6::QSchannelBackendPlugin Qt6::QTlsBackendSchannelPlugin)
+            if(TARGET ${_plugin})
+                set(_kgc_schannel ${_plugin})
+                break()
+            endif()
+        endforeach()
+        if(_kgc_schannel AND TARGET Qt6::QWindowsIntegrationPlugin)
+            qt_import_plugins(KGroundControl NO_DEFAULT INCLUDE
+                Qt6::QWindowsIntegrationPlugin ${_kgc_schannel})
+            foreach(_image_plugin Qt6::QJpegPlugin Qt6::QICOPlugin Qt6::QSvgPlugin)
+                if(TARGET ${_image_plugin})
+                    qt_import_plugins(KGroundControl INCLUDE ${_image_plugin})
+                endif()
+            endforeach()
+        elseif(MINGW AND CMAKE_CROSSCOMPILING)
+            message(FATAL_ERROR "The static Windows Qt SDK must include the Windows platform and Schannel plugins.")
+        endif()
     endif()
 endif()
 
@@ -575,7 +574,7 @@ endif()
 set(KGC_OPENSSL_RUNTIME_DIR "" CACHE PATH "Directory containing matching Windows OpenSSL runtime DLLs")
 set(KGC_DEPLOY_RUNTIME_FILES "" CACHE STRING "Additional runtime files to include in deployments (semicolon-separated)")
 set(_kgc_extra_runtime_files "${KGC_DEPLOY_RUNTIME_FILES}")
-if(WIN32 AND (TARGET Qt6::QTlsBackendOpenSSLPlugin OR QT_FEATURE_openssl))
+if(WIN32 AND NOT _kgc_schannel AND (TARGET Qt6::QTlsBackendOpenSSLPlugin OR QT_FEATURE_openssl))
     if(KGC_OPENSSL_RUNTIME_DIR)
         set(_kgc_ssl_dirs "${KGC_OPENSSL_RUNTIME_DIR}")
     else()
@@ -622,7 +621,9 @@ set(VERSIONED_BINARY_NAME [==[${VERSIONED_BINARY_NAME}]==])
 set(IS_STATIC [==[${QT_STATIC_BUILD}]==])
 set(IS_WINDOWS [==[${WIN32}]==])
 set(IS_APPLE [==[${APPLE}]==])
-set(IS_MSVC [==[${MSVC}]==])
+set(USE_SCHANNEL [==[${_kgc_schannel}]==])
+set(IS_MINGW [==[${MINGW}]==])
+set(OBJDUMP_EXECUTABLE [==[${CMAKE_OBJDUMP}]==])
 set(STRIP_DEPLOYMENT [==[${KGC_STRIP_DEPLOYMENT}]==])
 set(STRIP_EXECUTABLE [==[${CMAKE_STRIP}]==])
 set(WINDEPLOYQT_EXECUTABLE [==[${WINDEPLOYQT_EXECUTABLE}]==])

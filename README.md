@@ -107,7 +107,7 @@ Install the workspace's recommended **CMake Tools** and **C/C++** extensions whe
 
 ### 2. Set up Qt
 
-Use a Qt SDK matching your compiler and processor architecture. The current Linux build has been verified with **static Qt 6.12.0**. Required modules include Widgets, Network, SerialPort, and Location.
+Use a Qt SDK matching your compiler and processor architecture. The bundled Ubuntu installer defaults to **static Qt 6.12.1**. Required modules include Widgets, Network, SerialPort, and Location.
 
 For a native Ubuntu SDK, run the included installer from the repository root:
 
@@ -115,7 +115,7 @@ For a native Ubuntu SDK, run the included installer from the repository root:
 bash tools/ubuntu/install_Qt.sh
 ```
 
-The script defaults to static Qt 6.12.0 under `~/Qt/Static/v6.12.0/install`, installs dependencies through `sudo`, and verifies the installed SDK. Building Qt can take substantial time and disk space. See the [Ubuntu Qt installer guide](tools/ubuntu/README.md) for options, retries, and shared builds; `bash tools/ubuntu/install_Qt.sh --help` lists its arguments.
+The script installs dependencies through `sudo`, builds Qt under `~/Qt/Static/v6.12.1`, and verifies the installed SDK. Building Qt can take substantial time and disk space. See the [Ubuntu Qt installer guide](tools/ubuntu/README.md) for options, retries, and shared builds; `bash tools/ubuntu/install_Qt.sh --help` lists its arguments.
 
 On Windows, use the [Qt source-build script](tools/windows/install_Qt.ps1) or install a matching MSVC x64 SDK with the [Qt installer](https://doc.qt.io/qt-6/get-and-install-qt.html). The Windows script has its own Qt version and build-type settings; review those before running it.
 
@@ -173,6 +173,48 @@ cmake --build --preset "Release (Linux)" --parallel 8
 Use `MinSizeRel (Linux)` for **Minimum Size Release** or `Debug (Linux)` for **Debug**. Windows preset identifiers use `(Windows)` instead of `(Linux)`; the IDE display names omit the OS suffix.
 
 For ARM64 or Raspberry Pi, use a matching native Qt SDK or a cross-compilation toolchain and target sysroot. The Ubuntu installer builds natively. See the [Qt Raspberry Pi cross-compilation documentation](https://wiki.qt.io/Cross-Compile_Qt_6_for_Raspberry_Pi) for target-specific setup, and keep local SDK/toolchain paths in a user preset.
+
+### Cross-compile Windows x64 from Ubuntu
+
+The [Windows cross installer](tools/ubuntu/install_windows.sh) uses POSIX-thread MinGW-w64 and matching Linux Qt host tools. It reuses an existing matching Linux SDK when available. From the repository root, choose one setup method.
+
+**Build the Windows SDK from source**
+
+```bash
+bash tools/ubuntu/install_windows.sh
+```
+
+**Install a trusted prebuilt SDK**
+
+```bash
+bash tools/ubuntu/install_windows.sh --deps-only
+bash /path/to/Qt-6.12.1-Win64Cross-LinuxHost-Static.run
+```
+
+Both methods install the [MinGW toolchain file](tools/ubuntu/toolchain-mingw64.cmake) under `~/Qt/Win64-Static/v6.12.1/install` alongside the Windows SDK. See the [Ubuntu installer guide](tools/ubuntu/README.md#portable-linux-and-windows-cross-sdks) for archive imports and custom paths.
+
+**Build KGroundControl**
+
+```bash
+cmake --preset "Release (Windows-Cross)"
+cmake --build --preset "Release (Windows-Cross)" --parallel 8
+
+cmake --preset "MinSizeRel (Windows-Cross)"
+cmake --build --preset "MinSizeRel (Windows-Cross)" --parallel 8
+```
+
+Only optimized profiles are available. Release targets x86-64-v3 CPUs including AVX2 support. MinSizeRel uses `-Os`, but the bundled Qt libraries still require the CPU features used to build the SDK. Use native MSVC presets for Windows debugging.
+
+To use a different SDK or patch release, inherit either cross preset in `CMakeUserPresets.json` and override both `CMAKE_PREFIX_PATH` and `CMAKE_TOOLCHAIN_FILE`. Alternatively, configure a fresh build directory with shell variables.
+
+```bash
+sdk="$HOME/Qt/Win64-Static/v6.12.0/install"
+cmake --preset "Release (Windows-Cross)" -B build/custom-win64 \
+  -DCMAKE_PREFIX_PATH="$sdk" -DCMAKE_TOOLCHAIN_FILE="$sdk/toolchain-mingw64.cmake"
+cmake --build build/custom-win64 --parallel 8
+```
+
+The build writes `build/windows-cross/<configuration>/bin/KGroundControl.exe` and packages a stripped copy under `DistributionKit/<configuration>/Windows/Static/v<version>/`. Windows supplies the system DLLs and Schannel HTTPS support. The static package skips `windeployqt` and OpenSSL DLLs. Packaging checks PE imports for unexpected compiler, Qt and other library DLLs. Native static Windows builds share that deployment folder, so save a copy before building the same application version with another compiler.
 
 ## Build output and deployment
 

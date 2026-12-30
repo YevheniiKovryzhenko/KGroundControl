@@ -69,7 +69,7 @@ if(NOT CMAKE_PREFIX_PATH AND
     endforeach()
 endif()
 
-if(Qt6_DIR)
+if(Qt6_DIR OR (MINGW AND CMAKE_CROSSCOMPILING))
     set(QT_VERSION_MAJOR 6)
 elseif(Qt5_DIR)
     set(QT_VERSION_MAJOR 5)
