@@ -1,8 +1,46 @@
+/****************************************************************************
+ *
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License as published by
+ *    the Free Software Foundation, either version 3 of the License, or
+ *    (at your option) any later version.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License Version 3 for more details.
+ *
+ *    You should have received a copy of the
+ *    GNU Affero General Public License Version 3
+ *    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions, and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions, and the following disclaimer in
+ *       the documentation and/or other materials provided with the
+ *       distribution.
+ *    3. No ownership or credit shall be claimed by anyone not mentioned in
+ *       the above copyright statement.
+ *    4. Any redistribution or public use of this software, in whole or in part,
+ *       whether standalone or as part of a different project, must remain
+ *       under the terms of the GNU Affero General Public License Version 3,
+ *       and all distributions in binary form must be accompanied by a copy of
+ *       the source code, as stated in the GNU Affero General Public License.
+ *
+ ****************************************************************************/
+
+#include "general/widget_helpers.h"
 #include "plot/plotting_manager.h"
 #include "ui_plotting_manager.h"
+#include "plot/plot_overlay.h"
+#include <QResizeEvent>
+#include <QTabBar>
 #include "plot/plot_signal_registry.h"
 #include "plot/plot_canvas.h"
-#include "plot/create_3d_group_dialog.h"
+#include "plot/plot_signal_ui_helpers.h"
 #include <QColorDialog>
 #include <QApplication>
 #include <QMouseEvent>
@@ -12,6 +50,7 @@
 #include <QScrollBar>
 #include <QScopedValueRollback>
 #include <QSignalBlocker>
+#include <QShortcut>
 #include <QVBoxLayout>
 
 // Axis limits accept scientific notation in both plot modes.
@@ -31,7 +70,11 @@ public:
 protected:
     QString textFromValue(double value) const override
     {
-        return scientific_ ? QString::number(value, 'E', 3) : QDoubleSpinBox::textFromValue(value);
+        if (scientific_) return QString::number(value, 'E', 3);
+        auto text = QDoubleSpinBox::textFromValue(value);
+        while (text.endsWith('0') && text.contains(locale().decimalPoint())) text.chop(1);
+        if (text.endsWith(locale().decimalPoint())) text.chop(1);
+        return text;
     }
 
     double valueFromText(const QString &text) const override
@@ -48,6 +91,36 @@ private:
 namespace {
 constexpr int BranchKey = Qt::UserRole + 1;
 
+// A tree item uses a fixed height. Switch the row layout before measuring
+// its panel so wrapped controls contribute their full height to the item.
+class SettingRow final : public QWidget {
+public:
+    SettingRow(QWidget *parent, const QString &text, int labelWidth, QWidget *field)
+        : QWidget(parent), layout_(new QBoxLayout(QBoxLayout::LeftToRight, this))
+    {
+        auto *label = new QLabel(text, this);
+        label->setMinimumWidth(labelWidth);
+        layout_->setContentsMargins(0, 0, 0, 0);
+        layout_->setSpacing(8);
+        layout_->addWidget(label);
+        layout_->addWidget(field, 1);
+        layout_->setSizeConstraint(QLayout::SetNoConstraint);
+    }
+
+    QSize minimumSizeHint() const override { return {0, layout_->minimumSize().height()}; }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        const auto required = layout_->itemAt(0)->minimumSize().width() + layout_->spacing()
+                              + layout_->itemAt(1)->minimumSize().width();
+        layout_->setDirection(event->size().width() < required ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    }
+
+private:
+    QBoxLayout *layout_;
+};
+
 // A tree caches row heights. Refresh the hint after nested layouts have
 // processed visibility changes, including changes made while collapsed.
 class SettingsPanel final : public QWidget {
@@ -56,10 +129,14 @@ public:
         : QWidget(tree), tree_(tree), relayout_(relayout)
     {
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setAutoFillBackground(true);
+        setBackgroundRole(QPalette::Base);
     }
 
     QTreeWidgetItem *attach(QTreeWidgetItem *section)
     {
+        layout()->setContentsMargins(8, 8, 8, 8);
+        layout()->setSpacing(10);
         layout()->setAlignment(Qt::AlignTop);
         auto *item = new QTreeWidgetItem(section);
         item->setFirstColumnSpanned(true);
@@ -206,17 +283,46 @@ PlottingManager::PlottingManager(QWidget* parent)
 {
     ui->setupUi(this);
 
-    // Prefer the right (plot) pane to grow more than the left settings panel
-    if (ui->splitter) {
-        // Allow users to fully collapse either child by dragging the splitter to the edge.
-        ui->splitter->setChildrenCollapsible(true);
-        // Left (index 0) gets lower priority, right (index 1) grows more
-        ui->splitter->setStretchFactor(0, 1);
-        ui->splitter->setStretchFactor(1, 5);
-        ui->splitter->setSizes({340, 720});
-    }
+    using widget_helpers::PanelStyle;
+    PanelStyle::tabs(ui->modeTabs);
+    ui->modeTabs->addTab(tr("2D Plot"));
+    ui->modeTabs->addTab(tr("3D Plot"));
+    ui->browserLayout->setContentsMargins(0, 0, 0, 0);
+    ui->settingsLayout->setContentsMargins(0, 0, 0, 0);
+    ui->splitter->setCollapsible(0, true);
+    ui->splitter->setCollapsible(1, false);
+    ui->splitter->setHandleWidth(6);
+    ui->splitterLeft->setChildrenCollapsible(false);
+    ui->splitterLeft->setMinimumWidth(fontMetrics().horizontalAdvance("Max Plot Rate (Hz):") + 180);
+    ui->splitter->setStretchFactor(1, 1);
+    ui->splitter->setSizes({0, 800});
+    ui->splitterLeft->setSizes({320, 330});
+    overlay_ = new PlotOverlay(ui->plotCanvas);
+    // Collapse by splitter size so its handle remains draggable at the edge.
+    connect(ui->splitter, &QSplitter::splitterMoved, this, [this] {
+        const int width = ui->splitter->sizes().first();
+        if (width > 0) sidebarWidth_ = width;
+    });
+    connect(overlay_, &PlotOverlay::toggleSidebar, this, [this] {
+        const auto sizes = ui->splitter->sizes();
+        const int total = sizes.first() + sizes.last();
+        const int width = sizes.first() ? 0 : qMin(sidebarWidth_, total - ui->plotCanvas->minimumWidth());
+        ui->splitter->setSizes({width, total - width});
+    });
+    auto *statusTimer = new QTimer(this);
+    statusTimer->setSingleShot(true);
+    connect(statusTimer, &QTimer::timeout, this, [this] {
+        ui->status->clear();
+        ui->status->setToolTip({});
+    });
+    connect(overlay_, &PlotOverlay::statusChanged, this, [this, statusTimer](const QString &message) {
+        ui->status->setText(ui->status->fontMetrics().elidedText(message, Qt::ElideMiddle, ui->status->width()));
+        ui->status->setToolTip(message);
+        statusTimer->start(7000);
+    });
+    connect(overlay_, &PlotOverlay::pauseChanged, ui->plotCanvas, &PlotCanvas::setPaused);
 
-    // Initialize registry and hand it to the canvas
+    // All plot windows share acquisition but keep independent view state.
     registry_ = &PlotSignalRegistry::instance();
     ui->plotCanvas->setRegistry(registry_);
 
@@ -228,41 +334,58 @@ PlottingManager::PlottingManager(QWidget* parent)
     setup3DGroupsTree();
     refreshSignalList();
 
-    // Wire up controls and timers (restores original 2D behaviour)
     connectSignals();
+    PanelStyle::tree(signalTree_, PanelStyle::Tree::Browser);
+    PanelStyle::tree(ui->tree3DGroups, PanelStyle::Tree::Browser);
+    PanelStyle::tree(ui->treeSettings, PanelStyle::Tree::Embedded);
+    connect(ui->signalSearch, &QLineEdit::textChanged, this, &PlottingManager::filterBrowser);
+    connect(ui->groupSearch, &QLineEdit::textChanged, this, &PlottingManager::filterBrowser);
+    connect(ui->modeTabs, &QTabBar::currentChanged, this, &PlottingManager::onPlotModeChanged);
+    onPlotModeChanged(ui->modeTabs->currentIndex());
+}
 
-    // Set scroll mode to ScrollPerPixel for smooth scrolling
-    connectTreeSignals();
+void PlottingManager::filterBrowser()
+{
+    const bool groups = ui->modeTabs->currentIndex() == 1;
+    auto *tree = groups ? ui->tree3DGroups : signalTree_;
+    const auto query = (groups ? ui->groupSearch : ui->signalSearch)->text().trimmed();
+    // Filtering only affects navigation. Hidden series keep plotting in order.
+    const auto matches = [&](auto &self, QTreeWidgetItem *item, bool parentMatch) -> bool {
+        const bool match = parentMatch || item->text(0).contains(query, Qt::CaseInsensitive)
+                           || item->toolTip(0).contains(query, Qt::CaseInsensitive);
+        bool visible = match;
+        for (int i = 0; i < item->childCount(); ++i)
+            visible |= self(self, item->child(i), match);
+        item->setHidden(!visible);
+        if (visible && !match) item->setExpanded(true);
+        return visible;
+    };
+    for (int i = 0; i < tree->topLevelItemCount(); ++i)
+        matches(matches, tree->topLevelItem(i), false);
+}
 
-    // Configure force update timer to drive canvas repaints when 'Force Max Update Rate' is enabled.
-    forceTimer_.setSingleShot(false);
-    connect(&forceTimer_, &QTimer::timeout, this, [this]{
-        if (ui && ui->plotCanvas && !ui->plotCanvas->isPaused()) ui->plotCanvas->requestRepaint();
-    });
-    // Ensure changes to the Max Rate update both the canvas throttling and the force timer interval when Force Update is active
-    if (spinMaxRate) {
-        // Keep the PlotCanvas informed of the desired max rate
-        connect(spinMaxRate, qOverload<int>(&QSpinBox::valueChanged), this, [this](int hz){
-            if (ui && ui->plotCanvas) ui->plotCanvas->setMaxPlotRateHz(hz);
-            if (!hz) return;
-            if (chkForceUpdate && chkForceUpdate->isChecked() && !(chkPause && chkPause->isChecked())) {
-                int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-                forceTimer_.start(ms);
-            }
-        });
-        // Initialize canvas max rate to the current control value
-        ui->plotCanvas->setMaxPlotRateHz(spinMaxRate->value());
-    }
-    // If Force Update is enabled by default, start the timer now
-    if (chkForceUpdate && chkForceUpdate->isChecked() && spinMaxRate && !(chkPause && chkPause->isChecked())) {
-        int hz = spinMaxRate->value(); int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-        forceTimer_.start(ms);
-    }
+void PlottingManager::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    updateRefresh();
+}
 
-    // Connect plot mode changes to handler
-    connect(ui->cmbPlotMode, qOverload<int>(&QComboBox::currentIndexChanged), this, &PlottingManager::onPlotModeChanged);
-    // Ensure initial mode state
-    onPlotModeChanged(ui->cmbPlotMode->currentIndex());
+void PlottingManager::hideEvent(QHideEvent *event)
+{
+    forceTimer_.stop();
+    QWidget::hideEvent(event);
+}
+
+void PlottingManager::updateRefresh()
+{
+    const int hz = spinMaxRate->value();
+    const bool periodic = chkForceUpdate->isChecked();
+    ui->plotCanvas->setMaxPlotRateHz(hz);
+    ui->plotCanvas->setDataDrivenRepaintEnabled(!periodic);
+    if (periodic && isVisible() && !ui->plotCanvas->isPaused())
+        forceTimer_.start(qMax(1, qRound(1000.0 / hz)));
+    else
+        forceTimer_.stop();
 }
 
 PlottingManager::~PlottingManager()
@@ -275,129 +398,205 @@ void PlottingManager::setup3DGroupsTree() {
     tree->setIndentation(14);
     tree->header()->setStretchLastSection(false);
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree->setSelectionMode(QAbstractItemView::SingleSelection);
-    for (auto* widget : QList<QWidget*>{ui->groupsHeader, ui->lblPlotMode, ui->lblSettings, ui->lblSignals})
-        widget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
 
-    // Connect add group button
-    connect(ui->btnAddGroup, &QToolButton::clicked, this, [this]{
-        Create3DGroupDialog dialog(registry_->listSignals(), this);
-        // Compute a unique default group name like "Group 1", "Group 2", ...
-        int idx = 1;
-        auto nameInUse = [this](const QString& name){
-            for (const auto& g : groups3D_) if (g.name == name) return true;
-            return false;
-        };
-        QString defaultName;
-        do {
-            defaultName = QString("Group %1").arg(idx++);
-        } while (nameInUse(defaultName));
-        dialog.setGroupName(defaultName);
-
-        if (dialog.exec() == QDialog::Accepted) {
-            Plot3DGroup group;
-            group.name = dialog.getGroupName();
-            group.enabled = true; // Start enabled so new groups are visible immediately
-            group.color = QColor::fromHsv((groups3D_.size() * 60) % 360, 200, 200); // Different colors
-            group.signalIds.append(dialog.getXSignal());
-            group.signalIds.append(dialog.getYSignal());
-            group.signalIds.append(dialog.getZSignal());
-            // Persist attitude selection into group
-            QString att = dialog.getAttitudeMode();
-            if (!att.isEmpty() && att != "None") {
-                group.attitudeMode = att;
-                if (att == "Euler") {
-                    group.rollSignal = dialog.getRollSignal();
-                    group.pitchSignal = dialog.getPitchSignal();
-                    group.yawSignal = dialog.getYawSignal();
-                    // default head style to Axes when attitude provided
-                    group.headPointStyle = "Axes";
-                } else if (att == "Quaternion") {
-                    group.qxSignal = dialog.getQxSignal();
-                    group.qySignal = dialog.getQySignal();
-                    group.qzSignal = dialog.getQzSignal();
-                    group.qwSignal = dialog.getQwSignal();
-                    group.headPointStyle = "Axes";
+    tree->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+    connect(tree, &QTreeWidget::itemChanged, this, [this, tree](QTreeWidgetItem *item, int column) {
+        if (!item || item->parent()) return;
+        const int index = tree->indexOfTopLevelItem(item);
+        if (index < 0 || index >= groups3D_.size()) return;
+        auto &group = groups3D_[index];
+        if (column == 1) {
+            group.enabled = item->checkState(1) == Qt::Checked;
+            ui->plotCanvas->setGroups3D(groups3D_);
+        } else if (column == 0) {
+            const QSignalBlocker block(tree);
+            const auto name = item->text(0).trimmed();
+            for (const auto &other : std::as_const(groups3D_)) {
+                if (name.isEmpty() || other.name == name) {
+                    item->setText(0, group.name);
+                    return;
                 }
             }
-            groups3D_.append(group);
-
-            updateGroups3DList(ui->tree3DGroups);
+            const bool follow = cameraTarget_->currentData() == group.name;
+            group.name = name;
+            item->setText(0, name);
             ui->plotCanvas->setGroups3D(groups3D_);
-            
-            // Automatically switch to 3D mode if this is the first group
-            if (groups3D_.size() == 1 && ui->cmbPlotMode->currentIndex() != 1) {
-                ui->cmbPlotMode->setCurrentIndex(1); // Switch to 3D mode
-            }
+            if (follow) cameraTarget_->setCurrentIndex(cameraTarget_->findData(name));
+            filterBrowser();
         }
     });
 
+    connect(tree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) {
+        const int idx = item ? item->data(0, Qt::UserRole).toInt() : -1;
+        selectedGroupIndex_ = idx >= 0 && idx < groups3D_.size() ? idx : -1;
+        const bool hidden = selectedGroupIndex_ < 0 || ui->modeTabs->currentIndex() != 1;
+        groupSignalsSection->setHidden(hidden);
+        groupStyleSection->setHidden(hidden);
+        if (selectedGroupIndex_ < 0) return;
+
+        loadGroupSignals(registry_->listSignals());
+
+        // Loading a style must not trigger edits that replace the shared group list.
+        const Plot3DGroup g = groups3D_.at(idx);
+        const QSignalBlocker headStyle(cmbHeadPointStyle), headSize(spinHeadPointSize);
+        const QSignalBlocker tailEnabled(chkTailEnable), tailTime(editTailTimeSpan);
+        const QSignalBlocker pointStyle(cmbTailPointStyle), pointSize(spinTailPointSize);
+        const QSignalBlocker lineStyle(cmbTailLineStyle), lineWidth(spinTailLineWidth);
+        const QSignalBlocker dashLength(spinTailDashLength), gapLength(spinTailGapLength);
+
+        auto showColor = [](QWidget* dot, const QColor& color) {
+            if (dot) dot->setStyleSheet(QString("border-radius:8px; border:1px solid palette(dark); background:%1;").arg(color.name()));
+        };
+        showColor(headColorDot, g.headColor);
+        showColor(tailColorDot, g.tailPointColor);
+        showColor(tailLineColorDot, g.tailLineColor);
+        cmbHeadPointStyle->setCurrentText(g.headPointStyle);
+        spinHeadPointSize->setValue(g.headPointSize);
+        chkTailEnable->setChecked(g.tailEnabled);
+        editTailTimeSpan->setValue(g.tailTimeSpanSec);
+        cmbTailPointStyle->setCurrentText(g.tailPointStyle);
+        spinTailPointSize->setValue(g.tailPointSize);
+        cmbTailLineStyle->setCurrentText(g.tailLineStyle);
+        spinTailLineWidth->setValue(g.tailLineWidth);
+        spinTailDashLength->setValue(g.tailDashLength);
+        spinTailGapLength->setValue(g.tailGapLength);
+
+        updateGroupStyleRows();
+    });
+
+    connect(ui->btnAddGroup, &QToolButton::clicked, this, [this, tree] {
+        Plot3DGroup group;
+        QSet<QString> names;
+        for (const auto &existing : std::as_const(groups3D_)) names.insert(existing.name);
+        int number = 1;
+        do group.name = tr("Group %1").arg(number++); while (names.contains(group.name));
+        group.color = QColor::fromHsv((groups3D_.size() * 60) % 360, 200, 200);
+        const auto definitions = registry_->listSignals();
+        for (int i = 0; i < 3; ++i) group.signalIds.append(definitions.value(i).id);
+        groups3D_.append(group);
+        ui->groupSearch->clear();
+        updateGroups3DList();
+        ui->plotCanvas->setGroups3D(groups3D_);
+        tree->setCurrentItem(tree->topLevelItem(groups3D_.size() - 1));
+        groupSignalsSection->setExpanded(true);
+        ui->treeSettings->scrollToItem(groupSignalsSection, QAbstractItemView::PositionAtTop);
+    });
+}
+
+void PlottingManager::loadGroupSignals(const QVector<PlotSignalDef> &definitions)
+{
+    if (selectedGroupIndex_ < 0) return;
+    const auto &group = groups3D_.at(selectedGroupIndex_);
+    attitudeMode_->setCurrentText(group.attitudeMode);
+    const QStringList ids = {group.signalIds.value(0), group.signalIds.value(1), group.signalIds.value(2),
+                             group.rollSignal, group.pitchSignal, group.yawSignal,
+                             group.qxSignal, group.qySignal, group.qzSignal, group.qwSignal};
+    bool missing = false;
+    for (int i = 0; i < signalFields_.size(); ++i) {
+        auto *field = signalFields_[i];
+        const bool active = i < 3 || group.attitudeMode == (i < 6 ? "Euler" : "Quaternion");
+        field->parentWidget()->setVisible(active);
+        if (!active) continue;
+        plot_signal_ui_helpers::populateSignalCombo(field, definitions);
+        field->setMinimumContentsLength(12);
+        int index = field->findData(ids[i]);
+        if (index < 0 && !ids[i].isEmpty()) {
+            missing = true;
+            field->addItem(tr("Removed · %1").arg(ids[i]), ids[i]);
+            index = field->count() - 1;
+        }
+        field->setCurrentIndex(index);
+        field->setToolTip(field->currentText());
+    }
+    bindingError_->setText(missing ? tr("A signal was removed. Select a replacement or tag it again.")
+                                   : tr("Select a different signal for each axis."));
+    bindingError_->setVisible(missing || !group.hasDistinctSignals());
+}
+
+void PlottingManager::editGroupSignals()
+{
+    if (selectedGroupIndex_ < 0) return;
+    auto &group = groups3D_[selectedGroupIndex_];
+    const auto id = [this](int i) { return signalFields_[i]->currentData().toString(); };
+    group.signalIds = {id(0), id(1), id(2)};
+    if (group.attitudeMode == "Euler") {
+        group.rollSignal = id(3);
+        group.pitchSignal = id(4);
+        group.yawSignal = id(5);
+    } else if (group.attitudeMode == "Quaternion") {
+        group.qxSignal = id(6);
+        group.qySignal = id(7);
+        group.qzSignal = id(8);
+        group.qwSignal = id(9);
+    }
+    if (group.attitudeMode == "None" && attitudeMode_->currentText() != "None")
+        cmbHeadPointStyle->setCurrentText("Axes");
+    group.attitudeMode = attitudeMode_->currentText();
+
+    // A reassigned axis may now belong under a different source branch.
+    auto *root = ui->tree3DGroups->topLevelItem(selectedGroupIndex_);
+    qDeleteAll(root->takeChildren());
+    const auto definitions = registry_->listSignals();
+    refreshGroupBindings(definitions);
+    loadGroupSignals(definitions);
+    filterBrowser();
+    ui->plotCanvas->setGroups3D(groups3D_);
 }
 
 void PlottingManager::connectSignals() {
-    // Wire top-level plot update controls
-    connect(doubleTimeSpan, qOverload<double>(&QDoubleSpinBox::valueChanged), this, &PlottingManager::onXAxisChanged);
-    connect(spinMaxRate,    qOverload<int>(&QSpinBox::valueChanged),         this, &PlottingManager::onXAxisChanged);
-    connect(cmbTimeUnits,   &QComboBox::currentTextChanged,                  this, &PlottingManager::onXAxisChanged);
+    connect(ui->plotCanvas, &PlotCanvas::editAxisTitle, this, &PlottingManager::editAxisTitle);
+    // Time controls belong to the 2D view.
+    connect(doubleTimeSpan, qOverload<double>(&QDoubleSpinBox::valueChanged), this, &PlottingManager::apply2DAxisSettings);
+    connect(cmbTimeUnits,   &QComboBox::currentTextChanged,                  this, &PlottingManager::apply2DAxisSettings);
 
-    // Force update tick (animated scroll without data) - drive the visible canvas regardless of mode
-    connect(&forceTimer_, &QTimer::timeout, this, [this]{
-        if (chkPause && chkPause->isChecked()) return; // paused stops UI updates
-        if (ui && ui->plotCanvas) ui->plotCanvas->requestRepaint();
-    });
-    // If defaults created chkForceUpdate as checked, start timer now
-    if (chkForceUpdate && chkForceUpdate->isChecked() && spinMaxRate) {
-        const int hz = spinMaxRate->value();
-        const int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-        forceTimer_.start(ms);
-    }
+    forceTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&forceTimer_, &QTimer::timeout, ui->plotCanvas, qOverload<>(&QWidget::update));
+    connect(spinMaxRate, &QSpinBox::valueChanged, this, &PlottingManager::updateRefresh);
+    connect(chkForceUpdate, &QCheckBox::toggled, this, &PlottingManager::updateRefresh);
+    connect(overlay_, &PlotOverlay::pauseChanged, this, &PlottingManager::updateRefresh);
 
-    // Y Axis live-update
-    connect(ui->plotCanvas, &PlotCanvas::yAutoRangeUpdated, this, [this](double mn, double mx){
-        // Mirror original behaviour: only update min/max controls when auto scaling is enabled.
-        // Update the controls for the active mode (2D or 3D).
-        if (!ui) return;
-        const int mode = ui->cmbPlotMode ? ui->cmbPlotMode->currentIndex() : 0; // 0=2D, 1=3D
-        if (mode == 0) {
-            // 2D: only update when either Expand or Shrink is enabled for 2D
-            if (!(checkYAutoExpand2D && checkYAutoExpand2D->isChecked()) && !(checkYAutoShrink2D && checkYAutoShrink2D->isChecked())) return;
-            if (doubleYMin2D) { doubleYMin2D->blockSignals(true); doubleYMin2D->setValue(mn); doubleYMin2D->blockSignals(false); }
-            if (doubleYMax2D) { doubleYMax2D->blockSignals(true); doubleYMax2D->setValue(mx); doubleYMax2D->blockSignals(false); }
-        } else {
-            // 3D: only update when either Expand or Shrink is enabled for 3D
-            if (!(checkYAutoExpand3D && checkYAutoExpand3D->isChecked()) && !(checkYAutoShrink3D && checkYAutoShrink3D->isChecked())) return;
-            ySettings3D_.minVal = mn;
-            ySettings3D_.maxVal = mx;
-            if (doubleYMin3D) { doubleYMin3D->blockSignals(true); doubleYMin3D->setValue(mn); doubleYMin3D->blockSignals(false); }
-            if (doubleYMax3D) { doubleYMax3D->blockSignals(true); doubleYMax3D->setValue(mx); doubleYMax3D->blockSignals(false); }
+    // Bind each axis once. Automatic limits flow back without triggering edits.
+    auto bindAxis = [this](int mode, AxisSettings &axis, QComboBox *scale, QCheckBox *expand,
+                           QCheckBox *shrink, SciDoubleSpinBox *low, SciDoubleSpinBox *high, auto rangeSignal) {
+        auto edit = [this, &axis, scale, expand, shrink, low, high, mode] {
+            axis.autoExpand = expand->isChecked();
+            axis.autoShrink = shrink->isChecked();
+            axis.logScale = scale->currentIndex() == 1;
+            const bool manual = !axis.autoExpand && !axis.autoShrink;
+            low->setEnabled(manual);
+            high->setEnabled(manual);
+            if (manual) {
+                axis.minVal = low->value();
+                axis.maxVal = high->value();
+            }
+            if (mode == ui->modeTabs->currentIndex()) applyAxes();
+        };
+        connect(scale, &QComboBox::currentIndexChanged, this, edit);
+        for (auto *box : {expand, shrink}) connect(box, &QCheckBox::toggled, this, edit);
+        for (auto *box : {low, high}) {
+            box->setDecimals(12);
+            connect(box, &QDoubleSpinBox::valueChanged, this, edit);
         }
-    });
-
-    // X Axis live-update
-    connect(ui->plotCanvas, &PlotCanvas::xAutoRangeUpdated, this, [this](double mn, double mx){
-        if (!ui) return;
-        const int mode = ui->cmbPlotMode ? ui->cmbPlotMode->currentIndex() : 0; // 0=2D, 1=3D
-        if (mode == 1) { // Only update for 3D mode
-            if (!(checkXAutoExpand && checkXAutoExpand->isChecked()) && !(checkXAutoShrink && checkXAutoShrink->isChecked())) return;
-            xSettings3D_.minVal = mn;
-            xSettings3D_.maxVal = mx;
-            if (doubleXMin) { doubleXMin->blockSignals(true); doubleXMin->setValue(mn); doubleXMin->blockSignals(false); }
-            if (doubleXMax) { doubleXMax->blockSignals(true); doubleXMax->setValue(mx); doubleXMax->blockSignals(false); }
-        }
-    });
-
-    // Z Axis live-update
-    connect(ui->plotCanvas, &PlotCanvas::zAutoRangeUpdated, this, [this](double mn, double mx){
-        if (!ui) return;
-        const int mode = ui->cmbPlotMode ? ui->cmbPlotMode->currentIndex() : 0; // 0=2D, 1=3D
-        if (mode == 1) { // Only update for 3D mode
-            if (!(checkZAutoExpand && checkZAutoExpand->isChecked()) && !(checkZAutoShrink && checkZAutoShrink->isChecked())) return;
-            zSettings3D_.minVal = mn;
-            zSettings3D_.maxVal = mx;
-            if (doubleZMin) { doubleZMin->blockSignals(true); doubleZMin->setValue(mn); doubleZMin->blockSignals(false); }
-            if (doubleZMax) { doubleZMax->blockSignals(true); doubleZMax->setValue(mx); doubleZMax->blockSignals(false); }
-        }
-    });
+        connect(ui->plotCanvas, rangeSignal, this, [this, &axis, low, high, mode](double min, double max) {
+            if (mode != ui->modeTabs->currentIndex()) return;
+            axis.minVal = min;
+            axis.maxVal = max;
+            const QSignalBlocker blockLow(low), blockHigh(high);
+            low->setValue(min);
+            high->setValue(max);
+        });
+        edit();
+    };
+    bindAxis(0, ySettings2D_, cmbYType2D, checkYAutoExpand2D, checkYAutoShrink2D,
+             doubleYMin2D, doubleYMax2D, &PlotCanvas::yAutoRangeUpdated);
+    bindAxis(1, xSettings3D_, cmbXType, checkXAutoExpand, checkXAutoShrink,
+             doubleXMin, doubleXMax, &PlotCanvas::xAutoRangeUpdated);
+    bindAxis(1, ySettings3D_, cmbYType3D, checkYAutoExpand3D, checkYAutoShrink3D,
+             doubleYMin3D, doubleYMax3D, &PlotCanvas::yAutoRangeUpdated);
+    bindAxis(1, zSettings3D_, cmbZType, checkZAutoExpand, checkZAutoShrink,
+             doubleZMin, doubleZMax, &PlotCanvas::zAutoRangeUpdated);
 
     // Style
     connect(cmbLineStyle,  &QComboBox::currentTextChanged, this, &PlottingManager::onStyleChanged);
@@ -422,43 +621,7 @@ void PlottingManager::connectSignals() {
         }
     });
 
-    // Pause / Force update behaviour - ensure both 2D and 3D canvases receive the commands
-    if (chkPause) connect(chkPause, &QCheckBox::toggled, this, [this](bool on){
-        if (ui && ui->plotCanvas) ui->plotCanvas->setPaused(on);
-        // If force update is enabled we disable data-driven repaints on the canvas(s)
-        if (ui && ui->plotCanvas) ui->plotCanvas->setDataDrivenRepaintEnabled(!(chkForceUpdate && chkForceUpdate->isChecked()));
-        if (on) {
-            forceTimer_.stop();
-        } else if (chkForceUpdate && chkForceUpdate->isChecked() && spinMaxRate) {
-            int hz = spinMaxRate->value(); int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-            forceTimer_.start(ms);
-        }
-    });
-    if (chkForceUpdate) connect(chkForceUpdate, &QCheckBox::toggled, this, [this](bool on){
-        // When force update toggles, enable/disable data-driven repainting on the canvas
-        if (ui && ui->plotCanvas) ui->plotCanvas->setDataDrivenRepaintEnabled(!on);
-        // Restart/stop the periodic force timer based on new state and pause setting
-        forceTimer_.stop();
-        if (on && spinMaxRate && (!chkPause || !chkPause->isChecked())) {
-            int hz = spinMaxRate->value(); int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-            forceTimer_.start(ms);
-        }
-    });
-
-    // Ensure max rate changes apply to canvas throttling and to the force timer when active
-    if (spinMaxRate) connect(spinMaxRate, qOverload<int>(&QSpinBox::valueChanged), this, [this](int hz){
-        if (ui && ui->plotCanvas) ui->plotCanvas->setMaxPlotRateHz(hz);
-        // If force update currently drives the UI and pause is not set, restart timer with new interval
-        if (chkForceUpdate && chkForceUpdate->isChecked() && !(chkPause && chkPause->isChecked())) {
-            forceTimer_.stop();
-            if (hz <= 0) hz = 30;
-            int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-            forceTimer_.start(ms);
-        }
-    });
-
-    // Initialize repaint mode based on default Force Update state
-    if (ui && ui->plotCanvas) ui->plotCanvas->setDataDrivenRepaintEnabled(!(chkForceUpdate && chkForceUpdate->isChecked()));
+    updateRefresh();
 }
 
 void PlottingManager::buildSettingsTree() {
@@ -468,46 +631,56 @@ void PlottingManager::buildSettingsTree() {
     relayout->setSingleShot(true);
     connect(relayout, &QTimer::timeout, tree, &QTreeWidget::doItemsLayout);
 
-    // Single helper to create a horizontal label + control row used throughout this function.
+    // Align labels across panels when the sidebar is wide enough.
     const int labelWidth = fontMetrics().horizontalAdvance(tr("Max Plot Rate (Hz):"));
     auto makeRow = [labelWidth](QWidget* parent, const QString& label, QWidget* control) -> QWidget* {
-        auto* row = new QWidget(parent);
-        auto* h = new QHBoxLayout(row);
-        h->setContentsMargins(0,0,0,0);
-        h->setSpacing(8);
-        auto* lbl = new QLabel(label, row);
-        lbl->setMinimumWidth(labelWidth);
-        h->addWidget(lbl);
-        h->addWidget(control, 1);
-        return row;
+        return new SettingRow(parent, label, labelWidth, control);
     };
-    
+
     tree->clear();
     tree->setIndentation(14);
     tree->setUniformRowHeights(false); // must be false for item widgets with variable height
-    tree->setExpandsOnDoubleClick(true);
-    tree->setAnimated(true);
-    tree->setSelectionMode(QAbstractItemView::NoSelection);
-    tree->setFocusPolicy(Qt::NoFocus);
+    tree->setAnimated(false);
     tree->setColumnCount(1);
     // Ensure the single column always uses available horizontal space so embedded widgets don't leave a gap
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     tree->header()->setStretchLastSection(true);
 
-    const QBrush sectionBrush = tree->palette().alternateBase();
     auto addSection = [&](const QString& title) -> QTreeWidgetItem* {
         auto* sec = new QTreeWidgetItem(tree);
         sec->setText(0, title);
+        sec->setSizeHint(0, QSize(1, tree->fontMetrics().height() + 16));
         sec->setFirstColumnSpanned(true);
         sec->setExpanded(false);
-        // Style like Inspector's expandable headers (gray background) and disable selection highlight via NoSelection mode
-        sec->setBackground(0, sectionBrush);
         return sec;
     };
 
     
 
-    // Plot Update section (first)
+    groupSignalsSection = addSection(tr("Group Signals"));
+    {
+        auto *panel = new SettingsPanel(tree, relayout);
+        auto *layout = new QVBoxLayout(panel);
+        attitudeMode_ = new QComboBox(panel);
+        attitudeMode_->addItems({"None", "Euler", "Quaternion"});
+        connect(attitudeMode_, &QComboBox::activated, this, &PlottingManager::editGroupSignals);
+        const QStringList labels = {"X", "Y", "Z", "Roll", "Pitch", "Yaw", "qx", "qy", "qz", "qw"};
+        for (const auto &label : labels) {
+            if (label == "Roll") layout->addWidget(makeRow(panel, tr("Attitude:"), attitudeMode_));
+            auto *field = new QComboBox(panel);
+            field->setPlaceholderText(tr("Select signal"));
+            signalFields_.append(field);
+            layout->addWidget(makeRow(panel, label + ":", field));
+            connect(field, &QComboBox::activated, this, &PlottingManager::editGroupSignals);
+        }
+        bindingError_ = new QLabel(panel);
+        bindingError_->setWordWrap(true);
+        layout->addWidget(bindingError_);
+        panel->attach(groupSignalsSection);
+        groupSignalsSection->setHidden(true);
+    }
+
+
     QTreeWidgetItem* upsec = addSection("Plot Update");
     {
         auto* cont = new SettingsPanel(tree, relayout);
@@ -519,53 +692,26 @@ void PlottingManager::buildSettingsTree() {
         spinMaxRate->setRange(1, 240);
         spinMaxRate->setValue(60);
         spinMaxRate->setToolTip("Upper bound on plot refresh frequency. UI updates won’t exceed this rate.");
-        // Force update and Pause
         chkForceUpdate = new QCheckBox("Force Max Update Rate", cont);
         chkForceUpdate->setChecked(true);
         chkForceUpdate->setToolTip("When enabled, the plot advances at the Max Plot Rate even if no new samples arrive (time window slides left).");
-        chkPause = new QCheckBox("Pause", cont);
-        chkPause->setChecked(false);
-        chkPause->setToolTip("Freeze the plot and stop UI updates. No new samples are drawn until unpaused.");
-        // Clear data button (moved here from Plot Appearance)
+        // Clearing affects all windows, so keep it out of the quick controls.
         auto* btnClear = new QToolButton(cont);
         btnClear->setText("Clear Recorded Data");
-        btnClear->setToolTip("Erase all recorded samples and reset plot time epoch.");
+        btnClear->setToolTip(tr("Erase recorded samples in all plots and reset the time origin."));
         v->addWidget(makeRow(cont, "Max Plot Rate (Hz):", spinMaxRate));
         v->addWidget(chkForceUpdate);
-        v->addWidget(chkPause);
         v->addWidget(btnClear);
         cont->attach(upsec);
         // Wiring
         connect(btnClear, &QToolButton::clicked, this, [this]{ registry_->clearAllSamplesAndResetEpoch(); });
-        connect(chkPause, &QCheckBox::toggled, this, [this](bool on){
-            ui->plotCanvas->setPaused(on);
-            // Keep repaint mode consistent with Force Update state when unpausing
-            if (ui->plotCanvas)
-                ui->plotCanvas->setDataDrivenRepaintEnabled(!(chkForceUpdate && chkForceUpdate->isChecked()));
-            // Reduce background wakeups while paused
-            if (on) {
-                forceTimer_.stop();
-            } else if (chkForceUpdate && chkForceUpdate->isChecked() && spinMaxRate) {
-                int hz = spinMaxRate->value(); int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-                forceTimer_.start(ms);
-            }
-        });
-        connect(chkForceUpdate, &QCheckBox::toggled, this, [this](bool on){
-            // Toggle repaint mode: ON => timer-driven (no data-driven repaints); OFF => data-driven
-            if (ui->plotCanvas)
-                ui->plotCanvas->setDataDrivenRepaintEnabled(!on);
-            forceTimer_.stop();
-            if (on && spinMaxRate && (!chkPause || !chkPause->isChecked())) {
-                int hz = spinMaxRate->value(); int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-                forceTimer_.start(ms);
-            }
-        });
-        // Initialize repaint mode based on default Force Update state
-        if (ui->plotCanvas)
-            ui->plotCanvas->setDataDrivenRepaintEnabled(!chkForceUpdate->isChecked());
     }
 
-    // 3D Camera section (shown only in 3D mode)
+    auto *exportSection = addSection(tr("Save image"));
+    auto *exportPanel = new SettingsPanel(tree, relayout);
+    overlay_->buildExportSettings(exportPanel);
+    exportPanel->attach(exportSection);
+
     camera3DSection = addSection("3D Camera");
     {
         auto* cont = new SettingsPanel(tree, relayout);
@@ -638,7 +784,7 @@ void PlottingManager::buildSettingsTree() {
 
         auto *target = new QComboBox(cont);
         target->addItem(tr("Scene center"));
-        target->setToolTip(tr("Follow the latest position of a group"));
+        cameraTarget_ = target;
         v->addWidget(makeRow(cont, "Target:", target));
         connect(ui->plotCanvas, &PlotCanvas::groupsChanged, target, [target](const QStringList& names) {
             const auto selected = target->currentData();
@@ -651,24 +797,9 @@ void PlottingManager::buildSettingsTree() {
         connect(target, &QComboBox::currentIndexChanged, this, [this, target] {
             ui->plotCanvas->setFollowGroup(target->currentData().toString());
         });
-        auto *buttons = new QHBoxLayout;
-        v->addLayout(buttons);
-        auto *fit = new QToolButton(cont);
-        fit->setText(tr("Fit view"));
-        buttons->addWidget(fit);
-        connect(fit, &QToolButton::clicked, ui->plotCanvas, &PlotCanvas::autoRangeCamera);
-        auto* btnReset = new QToolButton(cont);
-        btnReset->setText("Reset Camera");
-        btnReset->setToolTip("Reset camera to default position");
-        buttons->addWidget(btnReset);
-        buttons->addStretch();
-        auto *hint = new QLabel(tr("Drag to rotate · Shift-drag to pan · Scroll to zoom"), cont);
-        hint->setWordWrap(true);
-        v->addWidget(hint);
-
+        target->setToolTip(tr("Follow the latest position of a group. Drag to rotate, Shift-drag to pan, scroll to zoom."));
         cont->attach(camera3DSection);
 
-        // Initially hide camera section (shown only in 3D mode)
         camera3DSection->setHidden(true);
 
         // Wiring: user controls update the canvas (convert Euler to quaternion)
@@ -708,14 +839,9 @@ void PlottingManager::buildSettingsTree() {
             spinRoll->blockSignals(false); spinPitch->blockSignals(false); spinYaw->blockSignals(false); spinDist->blockSignals(false);
         });
 
-        connect(btnReset, &QToolButton::clicked, this, [this, target]{ target->setCurrentIndex(0); ui->plotCanvas->resetCamera(); });
-
-        // Connect to mode changes
-        connect(ui->cmbPlotMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index){
-            bool is3D = (index == 1); // 1 = 3D mode
-            if (camera3DSection) {
-                camera3DSection->setHidden(!is3D);
-            }
+        connect(overlay_, &PlotOverlay::resetCamera, this, [this, target] {
+            target->setCurrentIndex(0);
+            ui->plotCanvas->resetCamera();
         });
     }
 
@@ -750,14 +876,6 @@ void PlottingManager::buildSettingsTree() {
         connect(chkShowCenterAxes, &QCheckBox::toggled, this, [this](bool on){ if (ui && ui->plotCanvas) ui->plotCanvas->setShowCenterAxes(on); });
         connect(chkProportionalAxes, &QCheckBox::toggled, this, [this](bool on){ if (ui && ui->plotCanvas) ui->plotCanvas->setProportionalAxes(on); });
 
-        // Initially hidden (only show in 3D mode)
-        coordinateSection->setHidden(true);
-
-        // Mirror plot mode changes like camera3DSection
-        connect(ui->cmbPlotMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index){
-            bool is3D = (index == 1);
-            if (coordinateSection) coordinateSection->setHidden(!is3D);
-        });
     }
 
     // Group Style section (3D only, visible when a 3D group is selected)
@@ -906,6 +1024,18 @@ void PlottingManager::buildSettingsTree() {
     }
 
     // X-Axis section
+    auto addTitle = [&](QVBoxLayout *layout, PlotCanvas::PlotMode mode, Qt::Axis axis) {
+        auto *parent = layout->parentWidget();
+        auto *field = new QLineEdit(parent);
+        axisLabels_[mode][axis] = field;
+        const auto letter = QStringLiteral("XYZ").at(axis);
+        field->setObjectName(QString("axis%1Label%2D").arg(letter).arg(mode == PlotCanvas::Mode2D ? 2 : 3));
+        field->setClearButtonEnabled(true);
+        layout->addWidget(makeRow(parent, tr("%1 Label:").arg(letter), field));
+        connect(field, &QLineEdit::textChanged, this, [this, mode, axis](const QString &text) {
+            if (ui->plotCanvas->plotMode() == mode) ui->plotCanvas->setAxisTitle(axis, text);
+        });
+    };
     QTreeWidgetItem* xsec = addSection("X-Axis");
     {
         // Build two separate container widgets: one for 2D (time controls) and one for 3D (manual X controls).
@@ -913,45 +1043,31 @@ void PlottingManager::buildSettingsTree() {
         auto* cont2D = new SettingsPanel(tree, relayout);
         auto* v2D = new QVBoxLayout(cont2D);
         v2D->setContentsMargins(4,4,4,4); v2D->setSpacing(6);
-        // X label for 2D (keeps synced with 3D label)
-        auto* txtXUnits2D = new QLineEdit(cont2D);
-        txtXUnits2D->setPlaceholderText("e.g. Position [m]");
-        txtXUnits2D->setToolTip("Units label for X axis.");
-        v2D->addWidget(makeRow(cont2D, "X Label:", txtXUnits2D));
-        connect(txtXUnits2D, &QLineEdit::textChanged, this, [this](const QString& t){ ui->plotCanvas->setXAxisTitle(t); ui->plotCanvas->requestRepaint(); });
-            doubleTimeSpan = new QDoubleSpinBox(cont2D);
-            doubleTimeSpan->setRange(0.1, 3600.0);
-            doubleTimeSpan->setDecimals(2);
-            doubleTimeSpan->setValue(10.0);
-            doubleTimeSpan->setToolTip("Visible time window span. Older data scrolls off to the left.");
-            cmbTimeUnits = new QComboBox(cont2D);
-            cmbTimeUnits->addItems({"seconds", "milli-seconds", "nano-seconds"});
-            cmbTimeUnits->setToolTip("Display unit for X axis labels (affects labeling only).");
-            v2D->addWidget(makeRow(cont2D, "Time Span:", doubleTimeSpan));
-            v2D->addWidget(makeRow(cont2D, "Time Units:", cmbTimeUnits));
+        addTitle(v2D, PlotCanvas::Mode2D, Qt::XAxis);
+        doubleTimeSpan = new QDoubleSpinBox(cont2D);
+        doubleTimeSpan->setRange(0.1, 3600.0);
+        doubleTimeSpan->setDecimals(2);
+        doubleTimeSpan->setValue(10.0);
+        doubleTimeSpan->setToolTip("Visible time window span. Older data scrolls off to the left.");
+        cmbTimeUnits = new QComboBox(cont2D);
+        cmbTimeUnits->addItems({"seconds", "milli-seconds", "nano-seconds"});
+        cmbTimeUnits->setToolTip("Display unit for X axis labels (affects labeling only).");
+        v2D->addWidget(makeRow(cont2D, "Time Span:", doubleTimeSpan));
+        v2D->addWidget(makeRow(cont2D, "Time Units:", cmbTimeUnits));
 
         // 3D/manual X widget
         auto* cont3D = new SettingsPanel(tree, relayout);
         auto* v3D = new QVBoxLayout(cont3D);
         v3D->setContentsMargins(4,4,4,4); v3D->setSpacing(6);
         cmbXType = new QComboBox(cont3D);
-        // X label for 3D (keeps synced with 2D label)
-        auto* txtXUnits3D = new QLineEdit(cont3D);
-        txtXUnits3D->setPlaceholderText("e.g. Position [m]");
-        txtXUnits3D->setToolTip("Units label for X axis.");
-        v3D->insertWidget(0, makeRow(cont3D, "X Label:", txtXUnits3D));
-        connect(txtXUnits3D, &QLineEdit::textChanged, this, [this](const QString& t){ ui->plotCanvas->setXAxisTitle(t); ui->plotCanvas->requestRepaint(); });
-
-        // Keep 2D/3D X label edits synchronized
-        connect(txtXUnits2D, &QLineEdit::textChanged, txtXUnits3D, [txtXUnits3D](const QString& t){ if (txtXUnits3D->text() != t) txtXUnits3D->setText(t); });
-        connect(txtXUnits3D, &QLineEdit::textChanged, txtXUnits2D, [txtXUnits2D](const QString& t){ if (txtXUnits2D->text() != t) txtXUnits2D->setText(t); });
+        addTitle(v3D, PlotCanvas::Mode3D, Qt::XAxis);
         cmbXType->addItems({"Linear", "Log"});
         cmbXType->setCurrentIndex(xSettings3D_.logScale ? 1 : 0);
         auto* rowAutoX = new QWidget(cont3D);
         auto* hAutoX = new QHBoxLayout(rowAutoX);
         hAutoX->setContentsMargins(0,0,0,0);
         hAutoX->setSpacing(12);
-        auto* lblAutoX = new QLabel("Auto scale range:", rowAutoX);
+        auto* lblAutoX = new QLabel("Auto:", rowAutoX);
         lblAutoX->setToolTip("Autoscale behavior: Expand grows outward; Shrink tightens inward. Uncheck both for manual min/max.");
         checkXAutoExpand = new QCheckBox("Expand", rowAutoX);
         checkXAutoExpand->setChecked(xSettings3D_.autoExpand);
@@ -994,10 +1110,6 @@ void PlottingManager::buildSettingsTree() {
         xAxis2DItem->setHidden(false);
         xAxis3DItem->setHidden(true);
 
-        // Initialize X-axis manual min/max enabled state based on auto settings
-        bool xAutoEnabled = !(xSettings3D_.autoExpand && xSettings3D_.autoShrink);
-        doubleXMin->setEnabled(xAutoEnabled); doubleXMin->setReadOnly(!xAutoEnabled);
-        doubleXMax->setEnabled(xAutoEnabled); doubleXMax->setReadOnly(!xAutoEnabled);
         // Wiring for X extras
         connect(spinXTicks, qOverload<int>(&QSpinBox::valueChanged), this, [this](int){ int nx = spinXTicks->value(); if (nx <= 0) nx = -1; ui->plotCanvas->setTickCounts(nx, (spinYTicks ? (spinYTicks->value()<=0 ? -1 : spinYTicks->value()) : -1)); });
         connect(chkShowXTicks, &QCheckBox::toggled, this, [this](bool on){ ui->plotCanvas->setShowXTicks(on); });
@@ -1008,43 +1120,6 @@ void PlottingManager::buildSettingsTree() {
             ui->plotCanvas->requestRepaint();
         });
 
-        // Wiring for X-axis 3D controls
-        connect(cmbXType, &QComboBox::currentTextChanged, this, [this](const QString& text){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                bool log = text.contains("log", Qt::CaseInsensitive);
-                xSettings3D_.logScale = log;
-                ui->plotCanvas->setXAxisLog(log);
-                onXAxisChanged();
-            }
-        });
-        connect(checkXAutoExpand, &QCheckBox::toggled, this, [this](bool checked){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                xSettings3D_.autoExpand = checked;
-                ui->plotCanvas->setXAxisAutoExpand(checked);
-                onXAxisChanged();
-            }
-        });
-        connect(checkXAutoShrink, &QCheckBox::toggled, this, [this](bool checked){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                xSettings3D_.autoShrink = checked;
-                ui->plotCanvas->setXAxisAutoShrink(checked);
-                onXAxisChanged();
-            }
-        });
-        connect(doubleXMin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                xSettings3D_.minVal = val;
-                ui->plotCanvas->setXAxisRange(xSettings3D_.minVal, xSettings3D_.maxVal);
-                onXAxisChanged();
-            }
-        });
-        connect(doubleXMax, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                xSettings3D_.maxVal = val;
-                ui->plotCanvas->setXAxisRange(xSettings3D_.minVal, xSettings3D_.maxVal);
-                onXAxisChanged();
-            }
-        });
     }
 
     // Y-Axis section
@@ -1055,14 +1130,14 @@ void PlottingManager::buildSettingsTree() {
         auto* v2D = new QVBoxLayout(cont2D);
         v2D->setContentsMargins(4,4,4,4);
         v2D->setSpacing(6);
-        // 2D controls
+        addTitle(v2D, PlotCanvas::Mode2D, Qt::YAxis);
         cmbYType2D = new QComboBox(cont2D);
         cmbYType2D->addItems({"Linear", "Log"});
         auto* rowAuto2D = new QWidget(cont2D);
         auto* hAuto2D = new QHBoxLayout(rowAuto2D);
         hAuto2D->setContentsMargins(0,0,0,0);
         hAuto2D->setSpacing(12);
-        auto* lblAuto2D = new QLabel("Auto scale range:", rowAuto2D);
+        auto* lblAuto2D = new QLabel("Auto:", rowAuto2D);
         lblAuto2D->setToolTip("Autoscale behavior: Expand grows outward; Shrink tightens inward. Uncheck both for manual min/max.");
         checkYAutoExpand2D = new QCheckBox("Expand", rowAuto2D);
         checkYAutoExpand2D->setChecked(ySettings2D_.autoExpand);
@@ -1091,12 +1166,7 @@ void PlottingManager::buildSettingsTree() {
         auto* v3D = new QVBoxLayout(cont3D);
         v3D->setContentsMargins(4,4,4,4);
         v3D->setSpacing(6);
-        // Y label for 3D
-        txtYUnits = new QLineEdit(cont3D);
-        txtYUnits->setPlaceholderText("e.g. Acceleration [m/s^2]");
-        txtYUnits->setToolTip("Units label for Y axis.");
-        v3D->addWidget(makeRow(cont3D, "Y Label:", txtYUnits));
-        connect(txtYUnits, &QLineEdit::textChanged, this, [this](const QString& t){ ui->plotCanvas->setYAxisUnitLabel(t); ui->plotCanvas->requestRepaint(); });
+        addTitle(v3D, PlotCanvas::Mode3D, Qt::YAxis);
         cmbYType3D = new QComboBox(cont3D);
         cmbYType3D->addItems({"Linear", "Log"});
         cmbYType3D->setCurrentIndex(ySettings3D_.logScale ? 1 : 0);
@@ -1104,7 +1174,7 @@ void PlottingManager::buildSettingsTree() {
         auto* hAuto3D = new QHBoxLayout(rowAuto3D);
         hAuto3D->setContentsMargins(0,0,0,0);
         hAuto3D->setSpacing(12);
-        auto* lblAuto3D = new QLabel("Auto scale range:", rowAuto3D);
+        auto* lblAuto3D = new QLabel("Auto:", rowAuto3D);
         lblAuto3D->setToolTip("Autoscale behavior: Expand grows outward; Shrink tightens inward. Uncheck both for manual min/max.");
         checkYAutoExpand3D = new QCheckBox("Expand", rowAuto3D);
         checkYAutoExpand3D->setChecked(ySettings3D_.autoExpand);
@@ -1147,67 +1217,12 @@ void PlottingManager::buildSettingsTree() {
         yAxis2DItem->setHidden(false);
         yAxis3DItem->setHidden(true);
 
-        // Initialize disabled/read-only state for current mode
-        updateYAxisEditability();
-
-        // Re-wire the existing connects to the new widgets (2D/3D handlers)
-        // 2D wiring
-        connect(cmbYType2D, &QComboBox::currentTextChanged, this, [this](const QString& text){
-            if (ui->cmbPlotMode->currentIndex() == 0) {
-                bool log = text.contains("log", Qt::CaseInsensitive);
-                ySettings2D_.logScale = log;
-                ui->plotCanvas->setYAxisLog(log);
-                ui->plotCanvas->requestRepaint();
-            }
-        });
-        connect(checkYAutoExpand2D, &QCheckBox::toggled, this, [this](bool checked){ if (ui->cmbPlotMode->currentIndex() == 0) { ySettings2D_.autoExpand = checked; ui->plotCanvas->setYAxisAutoExpand(checked); onYAxisChanged(); } });
-        connect(checkYAutoShrink2D, &QCheckBox::toggled, this, [this](bool checked){
-            if (ui->cmbPlotMode->currentIndex() == 0) {
-                ySettings2D_.autoShrink = checked;
-                ui->plotCanvas->setYAxisAutoShrink(checked);
-                onYAxisChanged();
-            }
-        });
-        connect(doubleYMin2D, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){ if (ui->cmbPlotMode->currentIndex() == 0) { ySettings2D_.minVal = val; ui->plotCanvas->setYAxisRange(ySettings2D_.minVal, ySettings2D_.maxVal); ui->plotCanvas->requestRepaint(); } });
-        connect(doubleYMax2D, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){ if (ui->cmbPlotMode->currentIndex() == 0) { ySettings2D_.maxVal = val; ui->plotCanvas->setYAxisRange(ySettings2D_.minVal, ySettings2D_.maxVal); ui->plotCanvas->requestRepaint(); } });
-        // 3D wiring
-        connect(cmbYType3D, &QComboBox::currentTextChanged, this, [this](const QString& text){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                bool log = text.contains("log", Qt::CaseInsensitive);
-                ySettings3D_.logScale = log;
-                ui->plotCanvas->setYAxisLog(log);
-                onYAxisChanged();
-            }
-        });
-        connect(checkYAutoExpand3D, &QCheckBox::toggled, this, [this](bool checked){ if (ui->cmbPlotMode->currentIndex() == 1) { ySettings3D_.autoExpand = checked; ui->plotCanvas->setYAxisAutoExpand(checked); onYAxisChanged(); } });
-        connect(checkYAutoShrink3D, &QCheckBox::toggled, this, [this](bool checked){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                ySettings3D_.autoShrink = checked;
-                ui->plotCanvas->setYAxisAutoShrink(checked);
-                onYAxisChanged();
-            }
-        });
-        connect(doubleYMin3D, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                ySettings3D_.minVal = val;
-                ui->plotCanvas->setYAxisRange(ySettings3D_.minVal, ySettings3D_.maxVal);
-                onYAxisChanged();
-            }
-        });
-        connect(doubleYMax3D, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){
-            if (ui->cmbPlotMode->currentIndex() == 1) {
-                ySettings3D_.maxVal = val;
-                ui->plotCanvas->setYAxisRange(ySettings3D_.minVal, ySettings3D_.maxVal);
-                onYAxisChanged();
-            }
-        });
-
         // Wiring for shared Y extras
         connect(spinYTicks, qOverload<int>(&QSpinBox::valueChanged), this, [this](int){ int ny = spinYTicks->value(); if (ny <= 0) ny = -1; ui->plotCanvas->setTickCounts((spinXTicks ? (spinXTicks->value()<=0 ? -1 : spinXTicks->value()) : -1), ny); });
         connect(chkShowYTicks, &QCheckBox::toggled, this, [this](bool on){ ui->plotCanvas->setShowYTicks(on); });
         connect(chkSciY, &QCheckBox::toggled, this, [this](bool on) {
             ui->plotCanvas->setScientificTicksY(on);
-            const bool is2D = ui->cmbPlotMode->currentIndex() == 0;
+            const bool is2D = ui->modeTabs->currentIndex() == 0;
             (is2D ? doubleYMin2D : doubleYMin3D)->setScientific(on);
             (is2D ? doubleYMax2D : doubleYMax3D)->setScientific(on);
             ui->plotCanvas->requestRepaint();
@@ -1222,11 +1237,7 @@ void PlottingManager::buildSettingsTree() {
         v->setContentsMargins(4,4,4,4);
         v->setSpacing(6);
         
-        auto* txtZUnits = new QLineEdit(cont);
-        txtZUnits->setPlaceholderText("e.g. Altitude [m]");
-        txtZUnits->setToolTip("Units label for Z axis.");
-        v->addWidget(makeRow(cont, "Z Label:", txtZUnits));
-        connect(txtZUnits, &QLineEdit::textChanged, this, [this](const QString& t){ ui->plotCanvas->setZAxisUnitLabel(t); ui->plotCanvas->requestRepaint(); });
+        addTitle(v, PlotCanvas::Mode3D, Qt::ZAxis);
 
         cmbZType = new QComboBox(cont);
         cmbZType->addItems({"Linear", "Log"});
@@ -1235,7 +1246,7 @@ void PlottingManager::buildSettingsTree() {
         auto* hAutoZ = new QHBoxLayout(rowAutoZ);
         hAutoZ->setContentsMargins(0,0,0,0);
         hAutoZ->setSpacing(12);
-        auto* lblAutoZ = new QLabel("Auto scale range:", rowAutoZ);
+        auto* lblAutoZ = new QLabel("Auto:", rowAutoZ);
         lblAutoZ->setToolTip("Autoscale behavior: Expand grows outward; Shrink tightens inward. Uncheck both for manual min/max.");
         checkZAutoExpand = new QCheckBox("Expand", rowAutoZ);
         checkZAutoExpand->setChecked(zSettings3D_.autoExpand);
@@ -1271,39 +1282,6 @@ void PlottingManager::buildSettingsTree() {
         cont->attach(zAxisSection);
         // Initially hide Z-axis section (shown only in 3D mode)
         zAxisSection->setHidden(true);
-        // Initialize disabled/read-only state while any Auto is checked
-        bool zAutoEnabled = !(zSettings3D_.autoExpand && zSettings3D_.autoShrink);
-        doubleZMin->setEnabled(zAutoEnabled); doubleZMin->setReadOnly(!zAutoEnabled);
-        doubleZMax->setEnabled(zAutoEnabled); doubleZMax->setReadOnly(!zAutoEnabled);
-        
-        // Wiring for Z-axis controls
-        connect(cmbZType, &QComboBox::currentTextChanged, this, [this](const QString& text){
-            bool log = text.contains("log", Qt::CaseInsensitive);
-            zSettings3D_.logScale = log;
-            ui->plotCanvas->setZAxisLog(log);
-            onZAxisChanged();
-        });
-        connect(checkZAutoExpand, &QCheckBox::toggled, this, [this](bool checked){
-            zSettings3D_.autoExpand = checked;
-            ui->plotCanvas->setZAxisAutoExpand(checked);
-            onZAxisChanged();
-        });
-        connect(checkZAutoShrink, &QCheckBox::toggled, this, [this](bool checked){
-            zSettings3D_.autoShrink = checked;
-            ui->plotCanvas->setZAxisAutoShrink(checked);
-            onZAxisChanged();
-        });
-        connect(doubleZMin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){
-            zSettings3D_.minVal = val;
-            ui->plotCanvas->setZAxisRange(zSettings3D_.minVal, zSettings3D_.maxVal);
-            onZAxisChanged();
-        });
-        connect(doubleZMax, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val){
-            zSettings3D_.maxVal = val;
-            ui->plotCanvas->setZAxisRange(zSettings3D_.minVal, zSettings3D_.maxVal);
-            onZAxisChanged();
-        });
-        
         // Wiring for Z extras
         connect(spinZTicks, qOverload<int>(&QSpinBox::valueChanged), this, [this](int){ int nz = spinZTicks->value(); if (nz <= 0) nz = -1; ui->plotCanvas->setTickCountZ(nz); });
         connect(chkShowZTicks, &QCheckBox::toggled, this, [this](bool on){ ui->plotCanvas->setShowZTicks(on); });
@@ -1588,11 +1566,7 @@ void PlottingManager::buildSettingsTree() {
         connect(chkGrid, &QCheckBox::toggled,   ui->plotCanvas, &PlotCanvas::setShowGrid);
         // Sync initial state for the grid checkbox as well
         chkGrid->setChecked(ui->plotCanvas->showGrid());
-        auto updateBgDot = [this]{
-            // try reading palette of canvas background or stored color; we track via setBackgroundColor calls
-            // We can't read from canvas easily, so we cache last set value locally by updating the dot style when user picks
-        };
-        connect(btnBg, &QToolButton::clicked, this, [this, chkGrid]{
+        connect(btnBg, &QToolButton::clicked, this, [this]{
             QColor c = QColorDialog::getColor(Qt::black, this, "Pick Background Color");
             if (!c.isValid()) return;
             ui->plotCanvas->setBackgroundColor(c);
@@ -1616,202 +1590,125 @@ void PlottingManager::buildSettingsTree() {
     tree->collapseItem(signalStyleSection);
     tree->collapseItem(vissec);
 
-    // Make clicking on a section row toggle expand/collapse (row-wide hotspot)
-    connect(tree, &QTreeWidget::itemClicked, this, [tree](QTreeWidgetItem* it, int){
-        if (!it) return;
-        if (it->childCount() > 0 && it->parent() == nullptr) {
-            it->setExpanded(!it->isExpanded());
-        }
-    });
 
-    // Initialize control enabled/read-only states after building the full settings UI
-    updateYAxisEditability();
-    // Initialize X/Z axis min/max enabled state too
-    onXAxisChanged();
-    onZAxisChanged();
-}
-
-void PlottingManager::connectTreeSignals() {
-    // Connect to expand/collapse events for tree widgets so we recompute scroll steps when layout changes
-    // IMPORTANT: This must only be called ONCE to avoid creating duplicate connections that leak memory
-    if (!ui) return;
-    
-    auto connectTree = [this](QTreeWidget* tree){
-        if (!tree) return;
-        
-        // Set scroll mode to ScrollPerPixel for smooth, fine-grained scrolling
-        // Qt will automatically use appropriate pixel-based steps instead of page-based jumps
-        tree->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-        tree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
-    };
-    
-    connectTree(ui->treeSettings);
-    connectTree(ui->tree3DGroups);
-    connectTree(signalTree_);
-}
-
-void PlottingManager::updateYAxisEditability() {
-    bool is2D = (ui->cmbPlotMode->currentIndex() == 0);
-    
-    // Update enabled/read-only state for current mode's controls
-    if (is2D) {
-        bool autoEnabled = !(ySettings2D_.autoExpand && ySettings2D_.autoShrink);
-        if (doubleYMin2D) {
-            doubleYMin2D->setEnabled(autoEnabled);
-            doubleYMin2D->setReadOnly(!autoEnabled);
-        }
-        if (doubleYMax2D) {
-            doubleYMax2D->setEnabled(autoEnabled);
-            doubleYMax2D->setReadOnly(!autoEnabled);
-        }
-    } else {
-        bool autoEnabled = !(ySettings3D_.autoExpand && ySettings3D_.autoShrink);
-        if (doubleYMin3D) {
-            doubleYMin3D->setEnabled(autoEnabled);
-            doubleYMin3D->setReadOnly(!autoEnabled);
-        }
-        if (doubleYMax3D) {
-            doubleYMax3D->setEnabled(autoEnabled);
-            doubleYMax3D->setReadOnly(!autoEnabled);
-        }
-    }
 }
 
 void PlottingManager::onPlotModeChanged(int index) {
-    updateYAxisEditability();
-    
-    // Update Z-axis section visibility
-    if (zAxisSection) {
-        zAxisSection->setHidden(index == 0); // Hide in 2D mode, show in 3D mode
-    }
-    
-    // Apply current mode's Y-axis settings to the canvas
-    if (index == 0) { // 2D mode
-        ui->plotCanvas->setYAxisLog(ySettings2D_.logScale);
-        ui->plotCanvas->setYAxisAutoExpand(ySettings2D_.autoExpand);
-        ui->plotCanvas->setYAxisAutoShrink(ySettings2D_.autoShrink);
-        ui->plotCanvas->setYAxisRange(ySettings2D_.minVal, ySettings2D_.maxVal);
-    } else { // 3D mode
-        ui->plotCanvas->setXAxisLog(xSettings3D_.logScale);
-        ui->plotCanvas->setXAxisAutoExpand(xSettings3D_.autoExpand);
-        ui->plotCanvas->setXAxisAutoShrink(xSettings3D_.autoShrink);
-        ui->plotCanvas->setXAxisRange(xSettings3D_.minVal, xSettings3D_.maxVal);
-
-        ui->plotCanvas->setYAxisLog(ySettings3D_.logScale);
-        ui->plotCanvas->setYAxisAutoExpand(ySettings3D_.autoExpand);
-        ui->plotCanvas->setYAxisAutoShrink(ySettings3D_.autoShrink);
-        ui->plotCanvas->setYAxisRange(ySettings3D_.minVal, ySettings3D_.maxVal);
-        
-        // Apply Z-axis settings for 3D mode
-        ui->plotCanvas->setZAxisLog(zSettings3D_.logScale);
-        ui->plotCanvas->setZAxisAutoExpand(zSettings3D_.autoExpand);
-        ui->plotCanvas->setZAxisAutoShrink(zSettings3D_.autoShrink);
-        ui->plotCanvas->setZAxisRange(zSettings3D_.minVal, zSettings3D_.maxVal);
-    }
-    // Toggle X-axis control visibility and apply mode-specific settings via helpers
-    bool is2D = (index == 0);
-    // Toggle the X-axis tree items/widgets so only the active mode's controls are present
+    const bool is2D = index == 0;
+    zAxisSection->setHidden(is2D);
     if (xAxis2DItem) xAxis2DItem->setHidden(!is2D);
     if (xAxis3DItem) xAxis3DItem->setHidden(is2D);
     
-    // Toggle the Y-axis tree items/widgets so only the active mode's controls are present
     if (yAxis2DItem) yAxis2DItem->setHidden(!is2D);
     if (yAxis3DItem) yAxis3DItem->setHidden(is2D);
 
-    if (is2D) apply2DAxisSettings(); else apply3DAxisSettings();
+    ui->plotCanvas->setPlotMode(is2D ? PlotCanvas::Mode2D : PlotCanvas::Mode3D);
+    applyAxes();
 
-    ui->groupsHeader->setVisible(!is2D);
+    camera3DSection->setHidden(is2D);
+    coordinateSection->setHidden(is2D);
+    ui->btnAddGroup->setVisible(!is2D);
+    ui->groupSearch->setVisible(!is2D);
     ui->tree3DGroups->setVisible(!is2D);
-    ui->lblSignals->setVisible(is2D);
+    ui->signalSearch->setVisible(is2D);
     signalTree_->setVisible(is2D);
-    if (groupStyleSection) groupStyleSection->setHidden(is2D || selectedGroupIndex_ < 0);
+    groupSignalsSection->setHidden(is2D || selectedGroupIndex_ < 0);
+    groupStyleSection->setHidden(is2D || selectedGroupIndex_ < 0);
     if (signalMathSection) signalMathSection->setHidden(!is2D || signalTree_->selectedItems().isEmpty());
 
-    // Propagate mode to the canvas so it switches rendering paths
-    if (ui && ui->plotCanvas) ui->plotCanvas->setPlotMode(is2D ? PlotCanvas::Mode2D : PlotCanvas::Mode3D);
+    signalStyleSection->setHidden(!is2D || signalTree_->selectedItems().isEmpty());
 
-    // Update axis control interactivity (enabled/disabled state of min/max based on autoscale toggles)
-    if (!is2D) {
-        onXAxisChanged(); // Updates X-axis min/max enabled state for 3D mode
+    overlay_->set3D(!is2D);
+    filterBrowser();
+    ui->plotCanvas->update();
+}
+
+void PlottingManager::editAxisTitle(Qt::Axis axis, QPoint position)
+{
+    auto *canvas = ui->plotCanvas;
+    auto *field = axisLabels_[canvas->plotMode()][axis];
+    if (!field) return;
+
+    // Editing on the canvas keeps the sidebar collapsed and uses the same
+    // field as a settings edit. The child widget is excluded from exports.
+    auto *editor = new QLineEdit(field->text(), canvas);
+    editor->setPlaceholderText(tr("%1 Label").arg(QStringLiteral("XYZ").at(axis)));
+    const auto size = editor->sizeHint().expandedTo(QSize(200, 0)).boundedTo(canvas->size());
+    const int x = qBound(0, position.x() - size.width() / 2, canvas->width() - size.width());
+    const int y = qBound(0, position.y() - size.height() / 2, canvas->height() - size.height());
+    editor->setGeometry(QRect(QPoint(x, y), size));
+    // QLineEdit skips editingFinished on focus loss if the text is unchanged.
+    connect(qApp, &QApplication::focusChanged, editor, [editor](QWidget *previous, QWidget *) {
+        if (previous == editor) editor->deleteLater();
+    });
+    connect(editor, &QLineEdit::editingFinished, field, [editor, field] {
+        field->setText(editor->text());
+        editor->deleteLater();
+    });
+    new QShortcut(QKeySequence(Qt::Key_Escape), editor, [editor] {
+        editor->blockSignals(true);
+        editor->deleteLater();
+    }, Qt::WidgetShortcut);
+    editor->show();
+    editor->setFocus();
+    editor->selectAll();
+}
+
+void PlottingManager::apply2DAxisSettings()
+{
+    const auto units = cmbTimeUnits->currentIndex();
+    const auto title = tr("Time (%1)").arg(units == 0 ? "s" : units == 1 ? "ms" : "ns");
+    auto *field = axisLabels_[PlotCanvas::Mode2D][Qt::XAxis];
+    if (field->text() == timeTitle_) field->setText(title);
+    timeTitle_ = title;
+    ui->plotCanvas->setTimeWindowSec(doubleTimeSpan->value());
+    ui->plotCanvas->setTimeUnitScale(units == 0 ? 1.0 : units == 1 ? 1e-3 : 1e-9);
+    ui->plotCanvas->requestRepaint();
+}
+
+void PlottingManager::applyAxes()
+{
+    const bool is2D = ui->modeTabs->currentIndex() == 0;
+    auto *canvas = ui->plotCanvas;
+    for (const auto axis : {Qt::XAxis, Qt::YAxis, Qt::ZAxis}) {
+        if (auto *field = axisLabels_[canvas->plotMode()][axis])
+            canvas->setAxisTitle(axis, field->text());
     }
-    onYAxisChanged(); // Updates Y-axis min/max enabled state for current mode
-    if (!is2D) {
-        onZAxisChanged(); // Updates Z-axis min/max enabled state for 3D mode
-    }
-
-    // Hide or show Signal Style section depending on mode (Signal Style is 2D-only)
-    if (signalStyleSection) signalStyleSection->setHidden(!is2D || signalTree_->selectedItems().isEmpty());
-
-    // Sync global canvas settings (pause, max-rate, data-driven repaint) so the canvas starts in
-    // the correct state immediately after switching modes.
-    if (ui && ui->plotCanvas) {
-        // Pause state
-        bool paused = (chkPause && chkPause->isChecked());
-        ui->plotCanvas->setPaused(paused);
-        // Max rate
-        if (spinMaxRate) ui->plotCanvas->setMaxPlotRateHz(spinMaxRate->value());
-        // Data-driven repaint enabled is the inverse of Force Update
-        bool forceOn = (chkForceUpdate && chkForceUpdate->isChecked());
-        ui->plotCanvas->setDataDrivenRepaintEnabled(!forceOn);
-    }
-
-    // Request an immediate repaint to reflect the new mode and synced settings
-    if (ui && ui->plotCanvas) ui->plotCanvas->requestRepaint();
-
-    // Start or stop the periodic force timer based on the Force Update and Pause controls.
-    // This applies regardless of current plot mode so 3D behaves like 2D when Force Update is enabled.
-    if (chkForceUpdate && chkForceUpdate->isChecked() && !(chkPause && chkPause->isChecked())) {
-        if (spinMaxRate) {
-            int hz = spinMaxRate->value(); if (hz <= 0) hz = 30;
-            int ms = qMax(1, int(1000.0 / double(hz) + 0.5));
-            forceTimer_.start(ms);
-        } else {
-            forceTimer_.start(33);
-        }
+    const auto &y = is2D ? ySettings2D_ : ySettings3D_;
+    canvas->setYAxisLog(y.logScale);
+    canvas->setYAxisAutoExpand(y.autoExpand);
+    canvas->setYAxisAutoShrink(y.autoShrink);
+    canvas->setYAxisRange(y.minVal, y.maxVal);
+    if (is2D) {
+        apply2DAxisSettings();
     } else {
-        forceTimer_.stop();
+        canvas->setXAxisLog(xSettings3D_.logScale);
+        canvas->setXAxisAutoExpand(xSettings3D_.autoExpand);
+        canvas->setXAxisAutoShrink(xSettings3D_.autoShrink);
+        canvas->setXAxisRange(xSettings3D_.minVal, xSettings3D_.maxVal);
+        canvas->setZAxisLog(zSettings3D_.logScale);
+        canvas->setZAxisAutoExpand(zSettings3D_.autoExpand);
+        canvas->setZAxisAutoShrink(zSettings3D_.autoShrink);
+        canvas->setZAxisRange(zSettings3D_.minVal, zSettings3D_.maxVal);
+        canvas->requestRepaint();
     }
-}
-
-void PlottingManager::apply2DAxisSettings() {
-    if (doubleTimeSpan) ui->plotCanvas->setTimeWindowSec(doubleTimeSpan->value());
-    if (cmbTimeUnits) {
-        QString t = cmbTimeUnits->currentText();
-        double scale = 1.0;
-        if (t.contains("milli", Qt::CaseInsensitive)) scale = 1e-3;
-        else if (t.contains("nano", Qt::CaseInsensitive)) scale = 1e-9;
-        ui->plotCanvas->setTimeUnitScale(scale);
-    }
-}
-
-void PlottingManager::apply3DAxisSettings() {
-    // Apply X-axis 3D settings from structure (same pattern as Y and Z)
-    ui->plotCanvas->setXAxisLog(xSettings3D_.logScale);
-    ui->plotCanvas->setXAxisAutoExpand(xSettings3D_.autoExpand);
-    ui->plotCanvas->setXAxisAutoShrink(xSettings3D_.autoShrink);
-    ui->plotCanvas->setXAxisRange(xSettings3D_.minVal, xSettings3D_.maxVal);
-
-    // Y-axis already applied in onPlotModeChanged
-    // Z-axis already applied in onPlotModeChanged
 }
 
 void PlottingManager::refreshSignalList() {
     const auto defsAll = registry_->listSignals();
     if (!signalTree_) {
-        auto* tree = new SignalTree(ui->scrollBottomContents);
+        auto* tree = new SignalTree(ui->browser);
         signalTree_ = tree;
         tree->setObjectName("treeSignals");
-        tree->setHeaderLabels({tr("Signal"), tr("En."), tr("Del.")});
+        tree->setHeaderLabels({tr("Signal"), tr("Show"), tr("Remove")});
         tree->header()->setStretchLastSection(false);
         tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
         tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
         tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
         tree->setIndentation(14);
         tree->setUniformRowHeights(true);
-        tree->setSelectionMode(QAbstractItemView::SingleSelection);
-        tree->setSelectionBehavior(QAbstractItemView::SelectRows);
         tree->reordered = [this] { updateEnabledSignals(); };
-        ui->leftBottomLayout->addWidget(tree, 1);
+        ui->browserLayout->addWidget(tree, 1);
         connect(tree, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* row, int col) {
             const auto id = row->data(0, Qt::UserRole).toString();
             if (id.isEmpty()) return;
@@ -1822,7 +1719,7 @@ void PlottingManager::refreshSignalList() {
         // Group rows are navigation only.
         connect(tree, &QTreeWidget::itemSelectionChanged, this, [this, tree]{
             const QScopedValueRollback guard(loadingStyle_, true);
-            const bool hasSel = ui->cmbPlotMode->currentIndex() == 0 && !tree->selectedItems().isEmpty();
+            const bool hasSel = ui->modeTabs->currentIndex() == 0 && !tree->selectedItems().isEmpty();
             // Show/hide sections based on selection
             if (signalStyleSection) signalStyleSection->setHidden(!hasSel);
             if (signalMathSection) signalMathSection->setHidden(!hasSel);
@@ -1940,6 +1837,8 @@ void PlottingManager::refreshSignalList() {
     }
     updateEnabledSignals();
     refreshGroupBindings(defsAll);
+    loadGroupSignals(defsAll);
+    filterBrowser();
 }
 
 void PlottingManager::updateEnabledSignals() {
@@ -1949,151 +1848,6 @@ void PlottingManager::updateEnabledSignals() {
             enabledOrdered_.append((*it)->data(0, Qt::UserRole).toString());
     }
     ui->plotCanvas->setEnabledSignals(enabledOrdered_);
-}
-
-void PlottingManager::onXAxisChanged() {
-    bool is2D = (ui->cmbPlotMode->currentIndex() == 0);
-    if (is2D) {
-        // Ignore manual X controls in 2D; apply time-based settings instead
-        apply2DAxisSettings();
-        ui->plotCanvas->requestRepaint();
-        return;
-    }
-
-    // 3D mode - use xSettings3D_ structure (same pattern as Y and Z)
-    if (!cmbXType) return;
-    const bool autoExpand = (checkXAutoExpand ? checkXAutoExpand->isChecked() : false);
-    const bool autoShrink = (checkXAutoShrink ? checkXAutoShrink->isChecked() : false);
-    const bool anyAuto = autoExpand || autoShrink;
-    // Gray out and make read-only when any autoscale is on; restore otherwise
-    if (doubleXMin) { doubleXMin->setEnabled(!anyAuto); doubleXMin->setReadOnly(anyAuto); }
-    if (doubleXMax) { doubleXMax->setEnabled(!anyAuto); doubleXMax->setReadOnly(anyAuto); }
-    xSettings3D_.autoExpand = autoExpand;
-    xSettings3D_.autoShrink = autoShrink;
-    ui->plotCanvas->setXAxisAutoExpand(autoExpand);
-    ui->plotCanvas->setXAxisAutoShrink(autoShrink);
-    const bool log = cmbXType->currentText().contains("log", Qt::CaseInsensitive);
-    xSettings3D_.logScale = log;
-    ui->plotCanvas->setXAxisLog(log);
-    // Update X min/max display precision dynamically when autoscale updates; also honor scientific toggle
-    if (!anyAuto) {
-        if (doubleXMin && doubleXMax) {
-            // Adjust decimals based on magnitude of values
-            auto setPrec = [&](QDoubleSpinBox* box){
-                double v = qAbs(box->value());
-                int dec = 3;
-                if (v > 0 && v < 1.0) {
-                    // increase decimals roughly to first significant digit
-                    int k = int(qCeil(-qLn(v)/qLn(10.0))) + 2; dec = qBound(3, k, 12);
-                }
-                box->setDecimals(dec);
-            };
-            setPrec(doubleXMin);
-            setPrec(doubleXMax);
-            xSettings3D_.minVal = doubleXMin->value();
-            xSettings3D_.maxVal = doubleXMax->value();
-            ui->plotCanvas->setXAxisRange(xSettings3D_.minVal, xSettings3D_.maxVal);
-        }
-    }
-    ui->plotCanvas->requestRepaint();
-}
-
-void PlottingManager::onYAxisChanged() {
-    bool is2D = (ui->cmbPlotMode->currentIndex() == 0);
-    if (is2D) {
-        // Apply 2D Y settings only
-        if (!cmbYType2D) return;
-        const bool autoExpand = (checkYAutoExpand2D ? checkYAutoExpand2D->isChecked() : false);
-        const bool autoShrink = (checkYAutoShrink2D ? checkYAutoShrink2D->isChecked() : false);
-        const bool anyAuto = autoExpand || autoShrink;
-        if (doubleYMin2D) { doubleYMin2D->setEnabled(!anyAuto); doubleYMin2D->setReadOnly(anyAuto); }
-        if (doubleYMax2D) { doubleYMax2D->setEnabled(!anyAuto); doubleYMax2D->setReadOnly(anyAuto); }
-        ui->plotCanvas->setYAxisAutoExpand(autoExpand);
-        ui->plotCanvas->setYAxisAutoShrink(autoShrink);
-        const bool log = cmbYType2D->currentText().contains("log", Qt::CaseInsensitive);
-        ui->plotCanvas->setYAxisLog(log);
-        if (!anyAuto) {
-            if (doubleYMin2D && doubleYMax2D)
-                ui->plotCanvas->setYAxisRange(doubleYMin2D->value(), doubleYMax2D->value());
-        }
-        ui->plotCanvas->requestRepaint();
-        return;
-    }
-
-    // 3D path
-    if (!cmbYType3D) return;
-    const bool autoExpand = (checkYAutoExpand3D ? checkYAutoExpand3D->isChecked() : false);
-    const bool autoShrink = (checkYAutoShrink3D ? checkYAutoShrink3D->isChecked() : false);
-    const bool anyAuto = autoExpand || autoShrink;
-    // Gray out and make read-only when any autoscale is on; restore otherwise
-    if (doubleYMin3D) { doubleYMin3D->setEnabled(!anyAuto); doubleYMin3D->setReadOnly(anyAuto); }
-    if (doubleYMax3D) { doubleYMax3D->setEnabled(!anyAuto); doubleYMax3D->setReadOnly(anyAuto); }
-    ui->plotCanvas->setYAxisAutoExpand(autoExpand);
-    ui->plotCanvas->setYAxisAutoShrink(autoShrink);
-    const bool log = cmbYType3D->currentText().contains("log", Qt::CaseInsensitive);
-    ui->plotCanvas->setYAxisLog(log);
-    // Update Y min/max display precision dynamically when autoscale updates; also honor scientific toggle
-    if (!anyAuto) {
-            if (doubleYMin3D && doubleYMax3D) {
-            // Adjust decimals based on magnitude of values
-            auto setPrec = [&](QDoubleSpinBox* box){
-                double v = qAbs(box->value());
-                int dec = 3;
-                if (v > 0 && v < 1.0) {
-                    // increase decimals roughly to first significant digit
-                    int k = int(qCeil(-qLn(v)/qLn(10.0))) + 2; dec = qBound(3, k, 12);
-                }
-                box->setDecimals(dec);
-            };
-            setPrec(doubleYMin3D);
-            setPrec(doubleYMax3D);
-            ui->plotCanvas->setYAxisRange(doubleYMin3D->value(), doubleYMax3D->value());
-        }
-    }
-    // If scientific Y is on, we keep spin boxes numeric but increase decimals as above; label formatting handled in canvas
-    if (!anyAuto) {
-        if (doubleYMin3D && doubleYMax3D)
-            ui->plotCanvas->setYAxisRange(doubleYMin3D->value(), doubleYMax3D->value());
-    }
-    ui->plotCanvas->requestRepaint();
-}
-
-void PlottingManager::onZAxisChanged() {
-    if (!cmbZType) return;
-    const bool autoExpand = (checkZAutoExpand ? checkZAutoExpand->isChecked() : false);
-    const bool autoShrink = (checkZAutoShrink ? checkZAutoShrink->isChecked() : false);
-    const bool anyAuto = autoExpand || autoShrink;
-    // Gray out and make read-only when any autoscale is on; restore otherwise
-    if (doubleZMin) { doubleZMin->setEnabled(!anyAuto); doubleZMin->setReadOnly(anyAuto); }
-    if (doubleZMax) { doubleZMax->setEnabled(!anyAuto); doubleZMax->setReadOnly(anyAuto); }
-    ui->plotCanvas->setZAxisAutoExpand(autoExpand);
-    ui->plotCanvas->setZAxisAutoShrink(autoShrink);
-    const bool log = cmbZType->currentText().contains("log", Qt::CaseInsensitive);
-    ui->plotCanvas->setZAxisLog(log);
-    // Update Z min/max display precision dynamically when autoscale updates; also honor scientific toggle
-    if (!anyAuto) {
-        if (doubleZMin && doubleZMax) {
-            // Adjust decimals based on magnitude of values
-            auto setPrec = [&](QDoubleSpinBox* box){
-                double v = qAbs(box->value());
-                int dec = 3;
-                if (v > 0 && v < 1.0) {
-                    // increase decimals roughly to first significant digit
-                    int k = int(qCeil(-qLn(v)/qLn(10.0))) + 2; dec = qBound(3, k, 12);
-                }
-                box->setDecimals(dec);
-            };
-            setPrec(doubleZMin);
-            setPrec(doubleZMax);
-            ui->plotCanvas->setZAxisRange(doubleZMin->value(), doubleZMax->value());
-        }
-    }
-    // If scientific Z is on, we keep spin boxes numeric but increase decimals as above; label formatting handled in canvas
-    if (!anyAuto) {
-        if (doubleZMin && doubleZMax)
-            ui->plotCanvas->setZAxisRange(doubleZMin->value(), doubleZMax->value());
-    }
-    ui->plotCanvas->requestRepaint();
 }
 
 void PlottingManager::onStyleChanged() {
@@ -2224,7 +1978,7 @@ void PlottingManager::refreshGroupBindings(const QVector<PlotSignalDef>& definit
                 field = new QTreeWidgetItem(parent);
                 field->setData(0, Qt::UserRole, i);
                 field->setData(0, Qt::UserRole + 2, axis);
-                field->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+                field->setFlags(Qt::ItemIsEnabled);
             }
             if (missing) removed.append(axis);
             const auto text = axis + " → " + titles.last();
@@ -2244,107 +1998,45 @@ void PlottingManager::refreshGroupBindings(const QVector<PlotSignalDef>& definit
             bind("qz", group.qzSignal);
             bind("qw", group.qwSignal);
         }
-        root->setText(0, removed.isEmpty() ? group.name : tr("%1 (%2 removed)").arg(group.name, removed.join(", ")));
+        root->setToolTip(0, removed.isEmpty() ? group.name : tr("%1 (%2 removed)").arg(group.name, removed.join(", ")));
     }
     bindingLabels_.swap(labels);
 }
 
 // Populate or refresh the 3D groups tree from the groups3D_ model
-void PlottingManager::updateGroups3DList(QTreeWidget* tree) {
-    if (!tree) tree = ui->tree3DGroups;
-    if (!tree) return;
+void PlottingManager::updateGroups3DList() {
+    auto *tree = ui->tree3DGroups;
 
     // Rebuilding clears the selection and can change every group index.
     selectedGroupIndex_ = -1;
-    if (groupStyleSection) groupStyleSection->setHidden(true);
-    disconnect(tree, &QTreeWidget::itemChanged, this, nullptr);
-    disconnect(tree, &QTreeWidget::itemClicked, this, nullptr);
+    groupSignalsSection->setHidden(true);
+    groupStyleSection->setHidden(true);
+    const QSignalBlocker block(tree);
 
     tree->clear();
-    tree->setColumnCount(3);
-    tree->setHeaderLabels(QStringList() << "Name" << "En." << "Del.");
-    tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-
     for (int i = 0; i < groups3D_.size(); ++i) {
         const auto& g = groups3D_.at(i);
         auto* it = new QTreeWidgetItem(tree);
         it->setText(0, g.name);
         it->setData(0, Qt::UserRole, i);
-        it->setFlags(it->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
+        it->setFlags(it->flags() | Qt::ItemIsEditable | Qt::ItemIsUserCheckable);
         it->setCheckState(1, g.enabled ? Qt::Checked : Qt::Unchecked);
 
-        // Delete checkbox in column 2
         auto* chkDel = new QCheckBox(tree);
         chkDel->setToolTip("Delete this 3D group");
         tree->setItemWidget(it, 2, chkDel);
         connect(chkDel, &QCheckBox::toggled, this, [this, i, tree](bool on){
             if (!on) return; // act only when checked
             if (i < 0 || i >= groups3D_.size()) return;
+            const int next = selectedGroupIndex_ - (selectedGroupIndex_ > i ? 1 : 0);
             groups3D_.removeAt(i);
-            updateGroups3DList(tree);
+            updateGroups3DList();
             ui->plotCanvas->setGroups3D(groups3D_);
+            if (!groups3D_.isEmpty())
+                tree->setCurrentItem(tree->topLevelItem(qBound(0, next, int(groups3D_.size()) - 1)));
         });
     }
 
     refreshGroupBindings(registry_->listSignals());
-
-    // When enable checkbox changes, update the model
-    connect(tree, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* it, int col){
-        if (!it) return;
-        if (col != 1 || it->parent()) return;
-        int idx = it->data(0, Qt::UserRole).toInt();
-        if (idx < 0 || idx >= groups3D_.size()) return;
-        groups3D_[idx].enabled = (it->checkState(1) == Qt::Checked);
-        ui->plotCanvas->setGroups3D(groups3D_);
-    });
-
-    // After population, lock En. and Del. columns to their minimal widths
-    tree->resizeColumnToContents(1);
-    tree->resizeColumnToContents(2);
-    int gcol1w = tree->columnWidth(1);
-    int gcol2w = tree->columnWidth(2);
-    tree->header()->setSectionResizeMode(1, QHeaderView::Fixed);
-    tree->header()->setSectionResizeMode(2, QHeaderView::Fixed);
-    tree->setColumnWidth(1, gcol1w);
-    tree->setColumnWidth(2, gcol2w);
-
-    connect(tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
-        const int idx = item ? item->data(0, Qt::UserRole).toInt() : -1;
-        selectedGroupIndex_ = idx >= 0 && idx < groups3D_.size() ? idx : -1;
-        if (groupStyleSection)
-            groupStyleSection->setHidden(selectedGroupIndex_ < 0 || ui->cmbPlotMode->currentIndex() != 1);
-        if (selectedGroupIndex_ < 0) return;
-
-        // Loading a style must not trigger edits that replace the shared group list.
-        const Plot3DGroup g = groups3D_.at(idx);
-        const QSignalBlocker headStyle(cmbHeadPointStyle), headSize(spinHeadPointSize);
-        const QSignalBlocker tailEnabled(chkTailEnable), tailTime(editTailTimeSpan);
-        const QSignalBlocker pointStyle(cmbTailPointStyle), pointSize(spinTailPointSize);
-        const QSignalBlocker lineStyle(cmbTailLineStyle), lineWidth(spinTailLineWidth);
-        const QSignalBlocker dashLength(spinTailDashLength), gapLength(spinTailGapLength);
-
-        auto showColor = [](QWidget* dot, const QColor& color) {
-            if (dot) dot->setStyleSheet(QString("border-radius:8px; border:1px solid palette(dark); background:%1;").arg(color.name()));
-        };
-        showColor(headColorDot, g.headColor);
-        showColor(tailColorDot, g.tailPointColor);
-        showColor(tailLineColorDot, g.tailLineColor);
-        cmbHeadPointStyle->setCurrentText(g.headPointStyle);
-        spinHeadPointSize->setValue(g.headPointSize);
-        chkTailEnable->setChecked(g.tailEnabled);
-        editTailTimeSpan->setValue(g.tailTimeSpanSec);
-        cmbTailPointStyle->setCurrentText(g.tailPointStyle);
-        spinTailPointSize->setValue(g.tailPointSize);
-        cmbTailLineStyle->setCurrentText(g.tailLineStyle);
-        spinTailLineWidth->setValue(g.tailLineWidth);
-        spinTailDashLength->setValue(g.tailDashLength);
-        spinTailGapLength->setValue(g.tailGapLength);
-
-        updateGroupStyleRows();
-    });
-
+    filterBrowser();
 }
-
-

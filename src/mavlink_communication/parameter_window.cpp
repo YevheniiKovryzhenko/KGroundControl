@@ -1,3 +1,38 @@
+/****************************************************************************
+ *
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License as published by
+ *    the Free Software Foundation, either version 3 of the License, or
+ *    (at your option) any later version.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License Version 3 for more details.
+ *
+ *    You should have received a copy of the
+ *    GNU Affero General Public License Version 3
+ *    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions, and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions, and the following disclaimer in
+ *       the documentation and/or other materials provided with the
+ *       distribution.
+ *    3. No ownership or credit shall be claimed by anyone not mentioned in
+ *       the above copyright statement.
+ *    4. Any redistribution or public use of this software, in whole or in part,
+ *       whether standalone or as part of a different project, must remain
+ *       under the terms of the GNU Affero General Public License Version 3,
+ *       and all distributions in binary form must be accompanied by a copy of
+ *       the source code, as stated in the GNU Affero General Public License.
+ *
+ ****************************************************************************/
+
+#include "general/widget_helpers.h"
 #include "mavlink_communication/parameter_window.h"
 #include "hardware_io/connection_manager.h"
 
@@ -110,19 +145,7 @@ public:
             qMin(fm.horizontalAdvance("MMMMMMMMMMMMMMMM") + 8, width * (stacked ? 59 : 34) / 100);
         const int valueWidth = stacked ? width - nameWidth : width / 4;
         p->save();
-        p->setClipRect(option.rect);
-        // A light selection tint keeps modified values legible on both themes.
-        p->fillRect(option.rect, palette.base());
-        if (selected) {
-            auto tint = palette.highlight().color();
-            tint.setAlpha(45);
-            p->fillRect(option.rect, tint);
-            p->fillRect(QRect(option.rect.topLeft(), QSize(4, option.rect.height())), palette.highlight());
-        } else if (option.state & QStyle::State_MouseOver) {
-            p->fillRect(option.rect, palette.alternateBase());
-        }
-        p->setPen(palette.color(QPalette::Midlight));
-        p->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+        widget_helpers::PanelStyle::paintDataRow(p, option);
         p->translate(option.rect.left() + 10, option.rect.top() + 8);
         p->setFont(option.font);
         auto draw = [&](int x, int y, int w, int role) {
@@ -242,10 +265,9 @@ QLabel *addFact(QFormLayout *form, const QString &name, const QString &value, bo
 } // namespace
 
 ParameterWindow::ParameterWindow(connection_manager *ports, mavlink_manager *manager, QWidget *parent)
-    : QWidget(parent, Qt::Window), ports_(ports), manager_(manager)
+    : QWidget(parent), ports_(ports), manager_(manager)
 {
     setWindowTitle(tr("Parameters"));
-    setAttribute(Qt::WA_DeleteOnClose);
     resize(1180, 680);
     auto *layout = new QVBoxLayout(this);
     auto *toolbar = new QHBoxLayout;
@@ -296,11 +318,7 @@ ParameterWindow::ParameterWindow(connection_manager *ports, mavlink_manager *man
     splitter->setChildrenCollapsible(false);
     layout->addWidget(splitter, 1);
     groups_ = new QListWidget(splitter);
-    groups_->setSpacing(2);
-    groups_->setStyleSheet(
-        "QListWidget::item { padding: 11px 8px; background: palette(button); color: palette(button-text); }"
-        "QListWidget::item:hover:!selected { background: palette(midlight); }"
-        "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }");
+    widget_helpers::PanelStyle::list(groups_, widget_helpers::PanelStyle::List::Groups);
     auto *browser = new QWidget(splitter);
     auto *browserLayout = new QVBoxLayout(browser);
     browserLayout->setContentsMargins(0, 0, 0, 0);
@@ -308,16 +326,12 @@ ParameterWindow::ParameterWindow(connection_manager *ports, mavlink_manager *man
     names_ = new ParameterList(browser);
     browserLayout->addWidget(names_, 1);
     names_->setItemDelegate(new ParameterRow(names_));
-    for (auto *list : {groups_, names_}) {
-        list->setUniformItemSizes(true);
-        list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-        list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        list->setMouseTracking(true);
-    }
+    widget_helpers::PanelStyle::list(names_, widget_helpers::PanelStyle::List::Data);
     auto *scroll = new QScrollArea(splitter);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     tabs_ = new QTabWidget;
+    widget_helpers::PanelStyle::tabs(tabs_);
     scroll->setWidget(tabs_);
     auto *page = new QWidget;
     tabs_->addTab(page, tr("Editor"));

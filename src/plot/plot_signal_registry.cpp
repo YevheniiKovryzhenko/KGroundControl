@@ -1,3 +1,37 @@
+/****************************************************************************
+ *
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License as published by
+ *    the Free Software Foundation, either version 3 of the License, or
+ *    (at your option) any later version.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License Version 3 for more details.
+ *
+ *    You should have received a copy of the
+ *    GNU Affero General Public License Version 3
+ *    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions, and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions, and the following disclaimer in
+ *       the documentation and/or other materials provided with the
+ *       distribution.
+ *    3. No ownership or credit shall be claimed by anyone not mentioned in
+ *       the above copyright statement.
+ *    4. Any redistribution or public use of this software, in whole or in part,
+ *       whether standalone or as part of a different project, must remain
+ *       under the terms of the GNU Affero General Public License Version 3,
+ *       and all distributions in binary form must be accompanied by a copy of
+ *       the source code, as stated in the GNU Affero General Public License.
+ *
+ ****************************************************************************/
+
 #include "plot/plot_signal_registry.h"
 
 #include <algorithm>
@@ -87,10 +121,18 @@ void PlotSignalRegistry::appendSample(const QString& id, qint64 t_ns, double val
     auto it = data_.find(id);
     if (it == data_.end()) return;
     if (epoch_ns_ < 0) epoch_ns_ = t_ns; // set global epoch at first sample
-    it->append({t_ns, value});
+    // Ordered samples allow both renderers to seek directly into history.
+    // Producers can deliver a late sample after a newer one.
+    if (it->isEmpty() || t_ns >= it->constLast().t_ns) {
+        it->append({t_ns, value});
+    } else {
+        const auto pos = std::upper_bound(it->cbegin(), it->cend(), t_ns,
+            [](qint64 time, const PlotSignalSample &sample) { return time < sample.t_ns; });
+        it->insert(pos - it->cbegin(), PlotSignalSample{t_ns, value});
+    }
     // Trim history older than bufferDurationSec_
     if (bufferDurationSec_ > 0) {
-        const qint64 oldest_ns = t_ns - static_cast<qint64>(bufferDurationSec_ * 1e9);
+        const qint64 oldest_ns = it->constLast().t_ns - static_cast<qint64>(bufferDurationSec_ * 1e9);
         auto& vec = *it;
         // Remove from front while older than window. Keep simple linear trim; samples are appended in time order.
         int keepFrom = 0;
@@ -130,6 +172,12 @@ QVector<PlotSignalSample> PlotSignalRegistry::getSamples(const QString& id) cons
     return data_.value(id);
 }
 
+PlotSignalRegistry::SampleMap PlotSignalRegistry::snapshot() const
+{
+    QReadLocker guard(&lock_);
+    return data_;
+}
+
 void PlotSignalRegistry::setBufferDurationSec(double seconds) {
     if (seconds <= 0) seconds = 1.0; // minimal sane value
     {
@@ -161,11 +209,12 @@ qint64 PlotSignalRegistry::epochNs() const {
 }
 
 void PlotSignalRegistry::clearAllSamplesAndResetEpoch() {
+    qint64 epoch;
     {
         QWriteLocker guard(&lock_);
         for (auto it = data_.begin(); it != data_.end(); ++it) it.value().clear();
-        epoch_ns_ = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch() * 1000000LL;
+        epoch = epoch_ns_ = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch() * 1000000LL;
     }
     emit samplesCleared();
-    emit epochChanged(epoch_ns_);
+    emit epochChanged(epoch);
 }

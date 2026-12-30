@@ -32,38 +32,47 @@
  *
  ****************************************************************************/
 
-#ifndef FAKE_MOCAP_DIALOG_H
-#define FAKE_MOCAP_DIALOG_H
+#pragma once
 
-#include <QDialog>
-#include "general/settings.h"
+#include <QFrame>
 
-namespace Ui { class FakeMocapDialog; }
+class PlotCanvas;
+class QComboBox;
+class QLineEdit;
+class QPropertyAnimation;
+class QSpinBox;
+class QThread;
+class QToolButton;
 
-class FakeMocapDialog : public QDialog {
+class PlotOverlay final : public QFrame
+{
     Q_OBJECT
-public:
-    explicit FakeMocapDialog(QWidget* parent = nullptr);
-    ~FakeMocapDialog();
+  public:
+    explicit PlotOverlay(PlotCanvas *canvas);
+    ~PlotOverlay() override;
+    void buildExportSettings(QWidget *panel);
+    void set3D(bool active);
 
-    void setSettings(const fake_mocap_settings& s);
+  signals:
+    void pauseChanged(bool paused);
+    void resetCamera();
+    void toggleSidebar();
+    void statusChanged(const QString &message);
 
-signals:
-    void settingsChanged(const fake_mocap_settings& s);
+  protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
-private slots:
-    void on_btn_toggle_clicked();
-    void on_txt_period_textChanged(const QString& text);
-    void on_txt_radius_textChanged(const QString& text);
-    void on_txt_frame_id_textChanged(const QString& text);
-    void on_btn_reset_clicked();
-    void on_btn_save_clicked();
-    void on_btn_exit_clicked();
+  private:
+    void reveal(bool nearby);
+    void alignToCanvas();
+    bool revealed_ = false;
+    void saveImage();
 
-private:
-    void refreshUi();
-    fake_mocap_settings settings_;
-    Ui::FakeMocapDialog* ui;
+    PlotCanvas *canvas_;
+    QToolButton *pin_, *reset_, *fit_, *save_, *saveInSettings_;
+    QPropertyAnimation *slide_;
+    QComboBox *format_;
+    QLineEdit *folder_;
+    QSpinBox *dpi_;
+    QThread *writer_ = nullptr;
 };
-
-#endif // FAKE_MOCAP_DIALOG_H

@@ -1,12 +1,48 @@
+/****************************************************************************
+ *
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License as published by
+ *    the Free Software Foundation, either version 3 of the License, or
+ *    (at your option) any later version.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License Version 3 for more details.
+ *
+ *    You should have received a copy of the
+ *    GNU Affero General Public License Version 3
+ *    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions, and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions, and the following disclaimer in
+ *       the documentation and/or other materials provided with the
+ *       distribution.
+ *    3. No ownership or credit shall be claimed by anyone not mentioned in
+ *       the above copyright statement.
+ *    4. Any redistribution or public use of this software, in whole or in part,
+ *       whether standalone or as part of a different project, must remain
+ *       under the terms of the GNU Affero General Public License Version 3,
+ *       and all distributions in binary form must be accompanied by a copy of
+ *       the source code, as stated in the GNU Affero General Public License.
+ *
+ ****************************************************************************/
+
 #pragma once
 #include <QWidget>
+#include <QPainterPath>
+#include <array>
 #include <QHash>
 #include <QVector>
 #include <QColor>
 #include <QString>
 #include <limits>
+#include <optional>
 #include <QElapsedTimer>
-#include <QTimer>
 #include <QTimer>
 #include <QQuaternion>
 #include "plot/plot_signal_registry.h"
@@ -34,6 +70,8 @@ struct Plot3DGroup {
     QString qySignal;
     QString qzSignal;
     QString qwSignal;
+    QStringList activeSignals() const;
+    bool hasDistinctSignals() const;
     // Tail (time-history) customization
     bool tailEnabled = true;
     double tailTimeSpanSec = 10.0; // duration in seconds
@@ -137,17 +175,14 @@ public:
     void setBackgroundColor(const QColor& c) { bgColor_ = c; update(); }
     // Control whether 3D group name labels are drawn near head points in 3D mode
     void setShow3DGroupNames(bool show) { show3DGroupNames_ = show; update(); }
-    void setXAxisUnitLabel(const QString& unit) { xUnitLabel_ = unit; update(); }
-    void setYAxisUnitLabel(const QString& unit) { yUnitLabel_ = unit; update(); }
+    void setAxisTitle(Qt::Axis axis, const QString &title) { titles_[axis] = title; update(); }
     void setTickCounts(int xTicks, int yTicks) { tickCountX_ = xTicks; tickCountY_ = yTicks; update(); }
     void setShowXTicks(bool show) { showXTicks_ = show; update(); }
     void setShowYTicks(bool show) { showYTicks_ = show; update(); }
     void setScientificTicksX(bool on) { sciX_ = on; update(); }
     void setScientificTicksY(bool on) { sciY_ = on; update(); }
-    void setXAxisTitle(const QString& title) { xTitle_ = title; update(); }
 
     // Z-axis visual settings (for 3D plotting)
-    void setZAxisUnitLabel(const QString& unit) { zUnitLabel_ = unit; update(); }
     void setTickCountZ(int zTicks) { tickCountZ_ = zTicks; update(); }
     void setShowZTicks(bool show) { showZTicks_ = show; update(); }
     void setScientificTicksZ(bool on) { sciZ_ = on; update(); }
@@ -162,6 +197,7 @@ public:
     void setGroups3D(const QVector<Plot3DGroup>& groups);
     void setFollowGroup(const QString& name);
     void autoRangeCamera();
+    void fitView();
 
     // Camera controls for 3D (quaternion-based internally)
     void setCameraDistance(float distance);
@@ -185,6 +221,7 @@ public slots:
     void requestRepaint();
 
 signals:
+    void editAxisTitle(Qt::Axis axis, QPoint position);
     void groupsChanged(const QStringList& names);
     // Emitted when the camera parameters change (quaternion orientation, distance)
     void cameraChanged(const QQuaternion& orientation, float distance);
@@ -195,12 +232,16 @@ signals:
 
 protected:
     void paintEvent(QPaintEvent* ev) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mousePressEvent(QMouseEvent* ev) override;
     void mouseMoveEvent(QMouseEvent* ev) override;
     void mouseReleaseEvent(QMouseEvent* ev) override;
     void wheelEvent(QWheelEvent* ev) override;
 
 private:
+    bool fitY_ = false;
+    PlotSignalRegistry::SampleMap frozen_;
+    QVector<PlotSignalSample> samplesFor(const QString &id) const;
     PlotSignalRegistry* registry_ = nullptr;
     QVector<QString> enabledIds_;
     PlotMode mode_ = Mode2D;
@@ -246,7 +287,7 @@ private:
     QHash<QString, bool> legendMathById_;
 
     QColor pickColorFor(const QString& id) const;
-    QRect legendRect(const QRectF& plotRect) const; // compute legend rect at current position
+    QRect legendRect(const QRectF &plotRect, const QFontMetrics &metrics, QStringList &labels) const;
     QString legendTextFor(const QString& id) const;  // label or equation if enabled
     QString formatNumber(double v, int maxPrec = 3) const;
     bool transformValue(const QString& id, double x, double& yOut) const; // returns true if valid
@@ -261,9 +302,8 @@ private:
     bool showLegend_ = true;
     bool showGrid_ = false;
     QColor bgColor_ = QColor(Qt::black);
-    QString xUnitLabel_ = "s";
-    QString yUnitLabel_ = ""; // only draw unit text, not axis label
-    QString xTitle_ = "";     // editable X axis title (e.g., Time (s))
+    std::array<QString, 3> titles_;
+    std::array<QPainterPath, 3> titleTargets_;
 
     int tickCountX_ = -1; // -1 => auto
     int tickCountY_ = -1; // -1 => auto
@@ -273,13 +313,13 @@ private:
     bool sciY_ = false;
 
     // Z-axis visual settings
-    QString zUnitLabel_ = ""; // Z axis unit label
     int tickCountZ_ = -1; // -1 => auto
     bool showZTicks_ = true;
     bool sciZ_ = false;
 
     // legend drag state
-    mutable QPoint legendTopLeft_ = QPoint(-1, -1); // device coords; -1,-1 => unset
+    std::optional<QPoint> legendTopLeft_;
+    QRect drawnLegend_;
     bool draggingLegend_ = false;
     QPoint dragOffset_;
 

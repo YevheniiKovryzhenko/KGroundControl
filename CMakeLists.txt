@@ -163,6 +163,7 @@ set(PROJECT_HEADERS
 
     # General
     include/general/settings.h
+    include/general/stream_rate.h
     include/general/threads.h
     include/general/widget_helpers.h
 
@@ -196,7 +197,7 @@ set(PROJECT_HEADERS
     include/mavlink_communication/vehicle_reports_view.h
     
     # Motion Capture group
-    include/mocap/fake_mocap_dialog.h
+    include/mocap/mocap_service.h
     include/mocap/mocap_manager.h
     
     # Plot group
@@ -204,7 +205,7 @@ set(PROJECT_HEADERS
     include/plot/plot_signal_registry.h
     include/plot/plot_signal_ui_helpers.h
     include/plot/plot_canvas.h
-    include/plot/create_3d_group_dialog.h
+    include/plot/plot_overlay.h
 )
 
 set(PROJECT_SOURCES
@@ -242,7 +243,7 @@ set(PROJECT_SOURCES
     src/mavlink_communication/vehicle_reports_view.cpp
     
     # Motion Capture group
-    src/mocap/fake_mocap_dialog.cpp
+    src/mocap/mocap_service.cpp
     src/mocap/mocap_manager.cpp
     
     # Plot group
@@ -250,19 +251,16 @@ set(PROJECT_SOURCES
     src/plot/plot_signal_registry.cpp
     src/plot/plot_signal_ui_helpers.cpp
     src/plot/plot_canvas.cpp
-    src/plot/create_3d_group_dialog.cpp
+    src/plot/plot_overlay.cpp
 )
 
 set(PROJECT_UI
     ui/kgroundcontrol.ui
     ui/mavlink_inspector.ui
-    ui/mocap_manager.ui
     ui/keybinddialog.ui
     # ui/cartography.ui
     ui/joystick_manager.ui
-    ui/fake_mocap_dialog.ui
     ui/plotting_manager.ui
-    ui/create_3d_group_dialog.ui
 )
 
 set(PROJECT_RESOURCES
@@ -334,6 +332,18 @@ target_compile_definitions(KGroundControl PRIVATE
 target_link_libraries(KGroundControl PRIVATE Qt${QT_VERSION_MAJOR}::Widgets)
 target_link_libraries(KGroundControl PRIVATE Qt${QT_VERSION_MAJOR}::SerialPort)
 target_link_libraries(KGroundControl PRIVATE Qt${QT_VERSION_MAJOR}::Network)
+
+# Static Qt builds can lack the platform plugin that reads GNOME's color preference.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(KGC_GIO QUIET IMPORTED_TARGET gio-2.0)
+        if(TARGET PkgConfig::KGC_GIO)
+            target_link_libraries(KGroundControl PRIVATE PkgConfig::KGC_GIO)
+            set_property(SOURCE src/general/widget_helpers.cpp APPEND PROPERTY COMPILE_DEFINITIONS KGC_GNOME_SETTINGS)
+        endif()
+    endif()
+endif()
 # target_link_libraries(KGroundControl PRIVATE Qt${QT_VERSION_MAJOR}::Location)
 
 
@@ -401,6 +411,9 @@ if(QT_VERSION_MAJOR EQUAL 6 AND UNIX AND NOT APPLE AND QT_STATIC_BUILD)
             Qt6::QXcbIntegrationPlugin
             Qt6::QTlsBackendOpenSSLPlugin
     )
+    if(TARGET Qt6::QJpegPlugin)
+        qt_import_plugins(KGroundControl INCLUDE Qt6::QJpegPlugin)
+    endif()
 endif()
 
 

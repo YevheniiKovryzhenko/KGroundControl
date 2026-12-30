@@ -34,42 +34,11 @@
 
 #include "kgroundcontrol.h"
 #include <QApplication>
-#include <QPalette>
-#include <QStyleFactory>
+#include "general/widget_helpers.h"
 #include <QSettings>
 #include <QFont>
 #include <QToolTip>
 #include <iostream>
-
-void configureDarkStyle()
-{
-    qApp->setStyle(QStyleFactory::create("Fusion"));
-    QPalette darkPalette;
-    darkPalette.setColor(QPalette::BrightText, Qt::red);
-    darkPalette.setColor(QPalette::WindowText, Qt::white);
-    // Make tooltips use a dark background with light text so they are
-    // readable with the application's dark theme.
-    QColor tooltipBg(50, 50, 50); // slightly lighter than Window for contrast
-    QColor tooltipText(230, 230, 230);
-    darkPalette.setColor(QPalette::ToolTipBase, tooltipBg);
-    darkPalette.setColor(QPalette::ToolTipText, tooltipText);
-    darkPalette.setColor(QPalette::Text, Qt::white);
-    darkPalette.setColor(QPalette::ButtonText, Qt::white);
-    darkPalette.setColor(QPalette::HighlightedText, Qt::black);
-    // Make placeholder/suggestion text slightly dim but readable on dark backgrounds
-    QColor placeholder(170, 170, 170);
-    darkPalette.setColor(QPalette::PlaceholderText, placeholder);
-    // Also ensure disabled text remains readable
-    darkPalette.setColor(QPalette::Disabled, QPalette::Text, QColor(160,160,160));
-    darkPalette.setColor(QPalette::Disabled, QPalette::WindowText, QColor(160,160,160));
-    darkPalette.setColor(QPalette::Window, QColor(53, 53, 53));
-    darkPalette.setColor(QPalette::Base, QColor(25, 25, 25));
-    darkPalette.setColor(QPalette::AlternateBase, QColor(53, 53, 53));
-    darkPalette.setColor(QPalette::Button, QColor(53, 53, 53));
-    darkPalette.setColor(QPalette::Link, QColor(42, 130, 218));
-    darkPalette.setColor(QPalette::Highlight, QColor(42, 130, 218));
-    qApp->setPalette(darkPalette);
-}
 
 int main(int argc, char *argv[])
 {
@@ -109,37 +78,18 @@ int main(int argc, char *argv[])
     }
 #endif
 
-    KGroundControl w;
-
-    /*
-    * Make the application use the Fusion style + dark palette
-    */
-    configureDarkStyle();
-
-    // Apply UI font from settings (with defaults) and minimal stylesheet
-    QCoreApplication::setOrganizationName("YevheniiKovryzhenko");
-    QCoreApplication::setOrganizationDomain("https://github.com/YevheniiKovryzhenko/KGroundControl");
-    QCoreApplication::setApplicationName("KGroundControl");
+    widget_helpers::PanelStyle::initializeAppearance();
     QSettings appSettings;
     QString fontFamily = appSettings.value("kgroundcontrol/font_family", QString("Ubuntu Sans")).toString();
     int fontSize = appSettings.value("kgroundcontrol/font_point_size", 11).toInt();
     a.setFont(QFont(fontFamily, fontSize));
-    // Keep QTextBrowser transparent but also ensure QToolTip uses a
-    // consistent dark style matching the palette. Use rgba for a subtle
-    // translucent background and a clear border to separate from content.
-    QColor tooltipBg(50, 50, 50); // slightly lighter than Window for contrast
-    QColor tooltipText(230, 230, 230);
-    QString tooltipStyle = QString(
-        "QTextBrowser { background: transparent; }"
-        "QToolTip { background-color: rgba(%1,%2,%3,230); color: %4; border: 1px solid rgba(0,0,0,120); padding: 4px; }"
-    ).arg(tooltipBg.red()).arg(tooltipBg.green()).arg(tooltipBg.blue()).arg(tooltipText.name());
-    a.setStyleSheet(tooltipStyle);
 
     // Ensure tooltip font matches application font for consistent sizing
     QFont tipFont = a.font();
     tipFont.setPointSize(fontSize);
     QToolTip::setFont(tipFont);
 
+    KGroundControl w;
     w.show();
     return a.exec();
 }

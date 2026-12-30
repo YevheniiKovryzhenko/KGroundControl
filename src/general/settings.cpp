@@ -376,19 +376,19 @@ QString mocap_settings::get_QString(void)
 
 void mocap_settings::save(QSettings &settings)
 {
-    settings.beginGroup("mocap");
+    settings.beginGroup("connection");
     settings.setValue("use_ipv6", use_ipv6);
     settings.setValue("host_address", host_address);
     settings.setValue("multicast_address", multicast_address);
     settings.setValue("local_address", local_address);
     settings.setValue("local_port", static_cast<int>(local_port));
-    settings.setValue("data_rotation", static_cast<int>(data_rotation));
+    settings.setValue("rotation_index", static_cast<int>(data_rotation));
     settings.endGroup();
 }
 
 bool mocap_settings::load(QSettings &settings)
 {
-    settings.beginGroup("mocap");
+    settings.beginGroup("connection");
     if (!settings.contains("local_port")) {
         settings.endGroup();
         return false;
@@ -398,83 +398,44 @@ bool mocap_settings::load(QSettings &settings)
     multicast_address = settings.value("multicast_address", multicast_address).toString();
     local_address   = settings.value("local_address", local_address).toString();
     local_port      = static_cast<uint16_t>(settings.value("local_port", local_port).toUInt());
-    data_rotation   = static_cast<mocap_rotation>(settings.value("data_rotation", static_cast<int>(data_rotation)).toInt());
+    data_rotation   = static_cast<mocap_rotation>(qBound(0, settings.value("rotation_index", 0).toInt(), 2));
     settings.endGroup();
     return true;
 }
 
 
-mocap_relay_settings::mocap_relay_settings(QObject *parent)
-    : QObject(parent)
+// The caller selects the numbered relay group. Keep the original keys so
+// existing bridge configurations survive the move to the background service.
+void mocap_relay_settings::save(QSettings &settings) const
 {
-
-}
-mocap_relay_settings::mocap_relay_settings(mocap_relay_settings &other)
-    : QObject(other.parent())
-{
-    frameid = other.frameid;
-    Port_Name = QString(other.Port_Name);
-    msg_option = other.msg_option;
-    sysid = other.sysid;
-    compid = other.compid;
-    update_rate_hz = other.update_rate_hz;
-    priority = other.priority;
+    settings.setValue("frameid", frameid);
+    settings.setValue("Port_Name", Port_Name);
+    settings.setValue("msg_option", static_cast<int>(msg_option));
+    settings.setValue("sysid", sysid);
+    settings.setValue("compid", static_cast<int>(compid));
+    settings.setValue("update_rate_hz", update_rate_hz);
+    settings.setValue("priority", priority);
+    settings.setValue("enabled", enabled);
+    settings.setValue("simulated", simulated);
 }
 
-mocap_relay_settings::~mocap_relay_settings()
-{
-
-}
-
-void mocap_relay_settings::printf(void)
-{
-    qDebug() << get_QString();
-}
-
-QString mocap_relay_settings::get_QString(void)
-{
-    QString text_out_ = "MOCAP Relay Settings:\n";
-    text_out_ += "Frame ID: " + QString::number(frameid) + "\n";
-    text_out_ += "Port: " + Port_Name + "\n";
-    text_out_ += "Message Option:" + enum_helpers::value2key(msg_option) + "\n";
-    text_out_ += "System ID: " + QString::number(sysid);
-    text_out_ += "Component ID: " + enum_helpers::value2key(compid);
-    return text_out_;
-}
-void mocap_relay_settings::save(QSettings &settings)
-{
-    if (frameid > -1 && Port_Name != "N/A" && !Port_Name.isEmpty())
-    {
-        settings.beginGroup("mocap_relay_settings");
-        // settings.beginGroup(Port_Name);
-        settings.setValue("frameid", frameid);
-        settings.setValue("Port_Name", Port_Name);
-        settings.setValue("msg_option", static_cast<uint>(msg_option));
-        settings.setValue("sysid", sysid);
-        settings.setValue("compid", static_cast<int32_t>(compid));
-        settings.setValue("update_rate_hz", update_rate_hz);
-        settings.setValue("priority", static_cast<int>(priority));
-        // settings.endGroup();
-        settings.endGroup();
-    }
-
-}
 bool mocap_relay_settings::load(QSettings &settings)
 {
-    settings.beginGroup("mocap_relay_settings");
-    if (!(settings.contains("frameid") && settings.contains("Port_Name") && settings.contains("msg_option") && settings.contains("sysid") && settings.contains("compid")))
-    {
-        settings.endGroup();
-        return false;
-    }
-    frameid = settings.value("frameid").toUInt();
+    frameid = settings.value("frameid", -1).toInt();
     Port_Name = settings.value("Port_Name").toString();
-    msg_option = static_cast<mocap_relay_msg_opt>(settings.value("msg_option").toUInt());
-    sysid = settings.value("sysid").toUInt();
-    compid = static_cast<mavlink_enums::mavlink_component_id>(settings.value("compid").toUInt());
+    const int message = settings.value("msg_option", mavlink_vision_position_estimate).toInt();
+    const int system = settings.value("sysid", 0).toInt();
+    const int component = settings.value("compid", -1).toInt();
+    if (frameid < 0 || Port_Name.isEmpty() || system <= 0 || system > 255 ||
+        component < 0 || component > 255 || message < 0 || message > mavlink_vision_position_estimate)
+        return false;
+    msg_option = static_cast<mocap_relay_msg_opt>(message);
+    sysid = system;
+    compid = static_cast<mavlink_enums::mavlink_component_id>(component);
     update_rate_hz = qBound(0, settings.value("update_rate_hz", 40).toInt(), 1000);
-    priority = settings.value("priority", priority).toInt();
-    settings.endGroup();
+    priority = qBound(0, settings.value("priority", priority).toInt(), int(QThread::TimeCriticalPriority));
+    enabled = settings.value("enabled", true).toBool();
+    simulated = settings.value("simulated", false).toBool();
     return true;
 }
 
@@ -496,7 +457,7 @@ QString fake_mocap_settings::get_QString(void)
 
 void fake_mocap_settings::save(QSettings &settings)
 {
-    settings.beginGroup("fake_mocap_settings");
+    settings.beginGroup("fake");
     settings.setValue("enabled", enabled);
     settings.setValue("period_s", period_s);
     settings.setValue("radius_m", radius_m);
@@ -506,7 +467,7 @@ void fake_mocap_settings::save(QSettings &settings)
 
 bool fake_mocap_settings::load(QSettings &settings)
 {
-    settings.beginGroup("fake_mocap_settings");
+    settings.beginGroup("fake");
     if (!(settings.contains("enabled") && settings.contains("period_s") && settings.contains("radius_m") && settings.contains("frame_id")))
     {
         settings.endGroup();

@@ -31,6 +31,7 @@
  *       the source code, as stated in the GNU Affero General Public License.
  *
  ****************************************************************************/
+
 #include <QPointer>
 #include <QDateTime>
 #include <QErrorMessage>

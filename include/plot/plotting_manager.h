@@ -1,3 +1,37 @@
+/****************************************************************************
+ *
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License as published by
+ *    the Free Software Foundation, either version 3 of the License, or
+ *    (at your option) any later version.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License Version 3 for more details.
+ *
+ *    You should have received a copy of the
+ *    GNU Affero General Public License Version 3
+ *    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions, and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions, and the following disclaimer in
+ *       the documentation and/or other materials provided with the
+ *       distribution.
+ *    3. No ownership or credit shall be claimed by anyone not mentioned in
+ *       the above copyright statement.
+ *    4. Any redistribution or public use of this software, in whole or in part,
+ *       whether standalone or as part of a different project, must remain
+ *       under the terms of the GNU Affero General Public License Version 3,
+ *       and all distributions in binary form must be accompanied by a copy of
+ *       the source code, as stated in the GNU Affero General Public License.
+ *
+ ****************************************************************************/
+
 #pragma once
 #include <QWidget>
 #include <QSplitter>
@@ -15,6 +49,8 @@
 namespace Ui { class PlottingManager; }
 class PlotSignalRegistry;
 class SciDoubleSpinBox;
+class PlotOverlay;
+class QLabel;
 
 class PlottingManager : public QWidget {
     Q_OBJECT
@@ -25,9 +61,6 @@ public:
 private slots:
     void refreshSignalList();
 
-    void onXAxisChanged();
-    void onYAxisChanged();
-    void onZAxisChanged();
     void onStyleChanged();
 
 private:
@@ -35,27 +68,28 @@ private:
     PlotSignalRegistry* registry_ = nullptr;
 
     void connectSignals();
-    void applySettingsToCanvas();
+    PlotOverlay *overlay_;
+    int sidebarWidth_ = 360;
+    void updateRefresh();
+    void filterBrowser();
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     void apply2DAxisSettings();
-    void apply3DAxisSettings();
+    void applyAxes();
     void buildSettingsTree();
     void updateSignalStyleRows();
     void updateGroupStyleRows();
-    void updateGroups3DList(QTreeWidget* tree);
+    void updateGroups3DList();
     void setup3DGroupsTree();
     void refreshGroupBindings(const QVector<PlotSignalDef>& definitions);
-    void updateYAxisEditability();
     void onPlotModeChanged(int index);
 
-    // Set scroll mode to ScrollPerPixel for smooth, fine-grained scrolling
-    void connectTreeSignals();
 
     // Controls created programmatically and embedded into the tree
     QDoubleSpinBox* doubleTimeSpan = nullptr;
     QSpinBox*       spinMaxRate    = nullptr;
     QComboBox*      cmbTimeUnits   = nullptr;
     QCheckBox*      chkForceUpdate = nullptr;
-    QCheckBox*      chkPause       = nullptr;
     // X axis extras
     QSpinBox*       spinXTicks     = nullptr;
     QCheckBox*      chkShowXTicks  = nullptr;
@@ -96,7 +130,6 @@ private:
     QSpinBox*       spinZTicks     = nullptr;
     QCheckBox*      chkShowZTicks  = nullptr;
     QCheckBox*      chkSciZ        = nullptr;
-    QLineEdit*      txtZUnits      = nullptr;
 
     QComboBox*      cmbLineStyle   = nullptr;
     QSpinBox*       spinLineWidth  = nullptr;
@@ -110,10 +143,9 @@ private:
     QSpinBox*       spinScatterSize = nullptr;
     // Plot type selector
     QComboBox*      cmbPlotType    = nullptr;
-    // Plot mode selector
-    // QComboBox*      cmbPlotMode    = nullptr;  // Now in UI
-    // visual settings controls (created in tree)
-    QLineEdit*      txtYUnits      = nullptr;
+    QLineEdit *axisLabels_[2][3] = {};
+    QString timeTitle_;
+    void editAxisTitle(Qt::Axis axis, QPoint position);
 
     // color indicators (small circular swatches)
     QWidget*        bgColorDot     = nullptr;
@@ -135,6 +167,13 @@ private:
     QTreeWidgetItem* camera3DSection = nullptr;
     QTreeWidgetItem* coordinateSection = nullptr;
     QTreeWidgetItem* zAxisSection = nullptr;
+    void loadGroupSignals(const QVector<PlotSignalDef>& definitions);
+    void editGroupSignals();
+    QTreeWidgetItem *groupSignalsSection = nullptr;
+    QComboBox *attitudeMode_ = nullptr;
+    QVector<QComboBox *> signalFields_;
+    QLabel *bindingError_ = nullptr;
+    QComboBox *cameraTarget_ = nullptr;
     QTreeWidgetItem* groupStyleSection = nullptr;
     // Group Style controls (3D-only, visible when a single 3D group is selected)
     // Tail (time-history) controls
@@ -184,29 +223,15 @@ private:
 
     int selectedGroupIndex_ = -1;
 
-    // Axis settings structure for 3D plotting (X, Y, Z all use same structure)
-    struct AxisSettings3D {
+    // Each mode retains its own Y range across tab switches.
+    struct AxisSettings {
         bool autoExpand = true;
         bool autoShrink = false;
         double minVal = -1.0;
         double maxVal = 1.0;
         bool logScale = false;
     };
-
-    // 3D mode axis settings (X, Y, Z)
-    AxisSettings3D xSettings3D_;
-    AxisSettings3D ySettings3D_;
-    AxisSettings3D zSettings3D_;
-
-    // Separate Y-axis settings for 2D mode only
-    struct YAxisSettings2D {
-        bool autoExpand = true;
-        bool autoShrink = false;
-        double minVal = -1.0;
-        double maxVal = 1.0;
-        bool logScale = false;
-    };
-    YAxisSettings2D ySettings2D_;
+    AxisSettings xSettings3D_, ySettings3D_, zSettings3D_, ySettings2D_;
 
     // Force update timer to animate plot with no data
     QTimer          forceTimer_;

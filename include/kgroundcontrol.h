@@ -46,6 +46,7 @@
 #include "mavlink_communication/remote_control_manager.h"
 
 // Forward declarations
+namespace widget_helpers { class PanelWorkspace; }
 class QDialog;
 class QLabel;
 class QWidget;
@@ -86,21 +87,13 @@ signals:
     void port_removed(QString port_name);
 
     void about2close(void);
-    void close_mocap(void);
-
 
 public slots:
     void get_settings(kgroundcontrol_settings* settings_out);
     void on_btn_settings_reset_now_clicked();
 
-    // void port_added_externally(QString port_name);
-
 private slots:
-
-    void on_btn_goto_comms_clicked();
-
-    void on_btn_c2t_go_back_clicked();
-
+    void on_cancelConnection_clicked();
     void on_btn_c2t_confirm_clicked();
 
     void on_btn_c2t_serial_toggled(bool checked);
@@ -113,35 +106,13 @@ private slots:
 
     void on_btn_local_update_clicked();
 
-    void on_btn_c2t_go_back_comms_clicked();
-
     void on_btn_add_comm_clicked();
 
     void on_btn_remove_comm_clicked();
 
-    void on_btn_mavlink_inspector_clicked();
-
-    void closeEvent(QCloseEvent *event);
-
-
-    void on_btn_settings_go_back_clicked();
-
-    void on_btn_settings_clicked();
-
     void on_checkBox_emit_system_heartbeat_toggled(bool checked);
 
     void on_list_connections_itemSelectionChanged();
-
-    void on_btn_mocap_clicked();
-
-
-
-    void mocap_closed(void);
-    void mocap_window_hidden(void);
-
-    void on_btn_joystick_clicked();
-
-    void on_btn_plotting_manager_clicked();
 
     void on_btn_check_updates_clicked();
     void on_btn_reinstall_clicked();
@@ -155,6 +126,12 @@ private slots:
     void onUpdateError(const QString &error);
 
 private:
+    void closeEvent(QCloseEvent *event) override;
+    void setupWorkspace();
+    MavlinkInspector *createInspector();
+    widget_helpers::PanelWorkspace *workspace_ = nullptr;
+    bool shuttingDown_ = false;
+
     quint64 editing_connection_id_ = 0;
     void edit_connection();
     void setup_connection_controls();
@@ -170,14 +147,12 @@ private:
     QString declined_update_version_;  // Track declined version to avoid re-prompting in same session
     bool install_update_on_exit_ = false;  // Flag to install update on app exit
 
+    MocapService *mocapService_ = nullptr;
     mocap_manager* mocap_manager_ = nullptr;
     connection_manager* connection_manager_ = nullptr;
     remote_control::manager* remote_control_manager_ = nullptr;
 
     mavlink_manager* mavlink_manager_ = nullptr;
-    // no persistent plotting manager; each click spawns a new window
-    // system_status_thread* systhread_ = nullptr;
-    // mocap_thread* mocap_thread_ = nullptr;
 
     bool eventFilter(QObject *watched, QEvent *event) override;
     void refresh_connection_details(void);

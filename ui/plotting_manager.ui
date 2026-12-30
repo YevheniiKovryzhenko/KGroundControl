@@ -2,167 +2,62 @@
 <ui version="4.0">
  <class>PlottingManager</class>
  <widget class="QWidget" name="PlottingManager">
-  <property name="geometry">
-   <rect>
-    <x>0</x>
-    <y>0</y>
-    <width>749</width>
-    <height>552</height>
-   </rect>
-  </property>
-  <property name="windowTitle">
-   <string>Plotting Manager</string>
-  </property>
-  <layout class="QVBoxLayout" name="verticalLayout">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>1180</width><height>700</height></rect></property>
+  <property name="windowTitle"><string>Plotting Manager</string></property>
+  <layout class="QVBoxLayout" name="verticalLayout" stretch="0,1">
+   <item>
+    <layout class="QHBoxLayout" name="modeLayout">
+     <item><widget class="QTabBar" name="modeTabs"/></item>
+     <item><widget class="QLabel" name="status">
+      <property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Fixed"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property>
+      <property name="textFormat"><enum>Qt::PlainText</enum></property>
+     </widget></item>
+    </layout>
+   </item>
    <item>
     <widget class="QSplitter" name="splitter">
-     <property name="orientation">
-      <enum>Qt::Horizontal</enum>
-     </property>
+     <property name="orientation"><enum>Qt::Horizontal</enum></property>
      <widget class="QSplitter" name="splitterLeft">
-      <property name="orientation">
-       <enum>Qt::Vertical</enum>
-      </property>
-      <widget class="QScrollArea" name="scrollTop">
-       <property name="widgetResizable">
-        <bool>true</bool>
-       </property>
-       <widget class="QWidget" name="scrollTopContents">
-        <property name="geometry">
-         <rect>
-          <x>0</x>
-          <y>0</y>
-          <width>720</width>
-          <height>263</height>
-         </rect>
-        </property>
-        <layout class="QVBoxLayout" name="leftTopLayout" stretch="0,0,0,1">
-         <property name="spacing"><number>4</number></property>
-         <item>
-          <widget class="QLabel" name="lblPlotMode">
-           <property name="text">
-            <string>Plot Mode</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QComboBox" name="cmbPlotMode">
-           <item>
-            <property name="text">
-             <string>2D Plot</string>
-            </property>
-           </item>
-           <item>
-            <property name="text">
-             <string>3D Plot</string>
-            </property>
-           </item>
-          </widget>
-         </item>
-         <item>
-          <widget class="QLabel" name="lblSettings">
-           <property name="text">
-            <string>Settings</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QTreeWidget" name="treeSettings">
-           <property name="headerHidden">
-            <bool>true</bool>
-           </property>
-           <column>
-            <property name="text">
-             <string notr="true">1</string>
-            </property>
-           </column>
-          </widget>
-         </item>
-        </layout>
-       </widget>
+      <property name="orientation"><enum>Qt::Vertical</enum></property>
+      <widget class="QWidget" name="browser">
+       <layout class="QVBoxLayout" name="browserLayout">
+        <item><layout class="QHBoxLayout" name="filterLayout">
+         <item><widget class="QLineEdit" name="signalSearch">
+          <property name="placeholderText"><string>Search signals</string></property>
+          <property name="clearButtonEnabled"><bool>true</bool></property>
+         </widget></item>
+         <item><widget class="QLineEdit" name="groupSearch">
+          <property name="placeholderText"><string>Search groups</string></property>
+          <property name="clearButtonEnabled"><bool>true</bool></property>
+         </widget></item>
+         <item><widget class="QToolButton" name="btnAddGroup">
+          <property name="text"><string>Add group</string></property>
+         </widget></item>
+        </layout></item>
+        <item><widget class="QTreeWidget" name="tree3DGroups">
+         <column><property name="text"><string>3D group</string></property></column>
+         <column><property name="text"><string>Show</string></property></column>
+         <column><property name="text"><string>Remove</string></property></column>
+        </widget></item>
+       </layout>
       </widget>
-      <widget class="QScrollArea" name="scrollBottom">
-       <property name="widgetResizable">
-        <bool>true</bool>
-       </property>
-       <widget class="QWidget" name="scrollBottomContents">
-        <property name="geometry">
-         <rect>
-          <x>0</x>
-          <y>0</y>
-          <width>720</width>
-          <height>263</height>
-         </rect>
-        </property>
-        <layout class="QVBoxLayout" name="leftBottomLayout" stretch="0,1,0">
-         <property name="spacing"><number>4</number></property>
-         <item>
-          <widget class="QWidget" name="groupsHeader" native="true">
-           <layout class="QHBoxLayout" name="groupsHeaderLayout">
-            <property name="leftMargin"><number>0</number></property>
-            <property name="topMargin"><number>0</number></property>
-            <property name="rightMargin"><number>0</number></property>
-            <property name="bottomMargin"><number>0</number></property>
-            <item><widget class="QLabel" name="lbl3DGroups">
-             <property name="text"><string>3D Groups</string></property>
-            </widget></item>
-            <item><widget class="QToolButton" name="btnAddGroup">
-             <property name="text"><string>+</string></property>
-             <property name="toolTip"><string>Add new 3D group</string></property>
-            </widget></item>
-           </layout>
-          </widget>
-         </item>
-         <item>
-          <widget class="QTreeWidget" name="tree3DGroups">
-           <property name="headerHidden">
-            <bool>false</bool>
-           </property>
-           <column>
-            <property name="text">
-             <string>Name</string>
-            </property>
-           </column>
-           <column>
-            <property name="text">
-             <string>En.</string>
-            </property>
-           </column>
-           <column>
-            <property name="text">
-             <string>Del.</string>
-            </property>
-           </column>
-          </widget>
-         </item>
-         <item>
-          <widget class="QLabel" name="lblSignals">
-           <property name="text">
-            <string>Available Signals</string>
-           </property>
-          </widget>
-         </item>
-        </layout>
-       </widget>
+      <widget class="QWidget" name="settings">
+       <layout class="QVBoxLayout" name="settingsLayout">
+        <item><widget class="QLabel" name="lblSettings"><property name="text"><string>Plot settings</string></property></widget></item>
+        <item><widget class="QTreeWidget" name="treeSettings">
+         <property name="headerHidden"><bool>true</bool></property>
+         <column><property name="text"><string>Settings</string></property></column>
+        </widget></item>
+       </layout>
       </widget>
      </widget>
-     <widget class="QWidget" name="rightPane">
-      <layout class="QVBoxLayout" name="rightLayout">
-       <item>
-        <widget class="PlotCanvas" name="plotCanvas" native="true"/>
-       </item>
-      </layout>
-     </widget>
+     <widget class="PlotCanvas" name="plotCanvas" native="true"/>
     </widget>
    </item>
   </layout>
  </widget>
  <customwidgets>
-  <customwidget>
-   <class>PlotCanvas</class>
-   <extends>QWidget</extends>
-   <header>plot/plot_canvas.h</header>
-  </customwidget>
+  <customwidget><class>PlotCanvas</class><extends>QWidget</extends><header>plot/plot_canvas.h</header></customwidget>
  </customwidgets>
  <resources/>
  <connections/>

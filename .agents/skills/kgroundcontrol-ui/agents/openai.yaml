@@ -1,0 +1,4 @@
+interface:
+  display_name: "KGroundControl UI"
+  short_description: "Design and review KGroundControl Qt panels"
+  default_prompt: "Use $kgroundcontrol-ui to rework this panel following the Parameters layout."

@@ -32,2039 +32,1045 @@
  *
  ****************************************************************************/
 
-#include "general/widget_helpers.h"
-#include "mavlink_communication/source_selection.h"
-#include <QMessageBox>
-#include <QErrorMessage>
-#include <QCloseEvent>
-#include <QShowEvent>
-#include <QApplication>
-#include <QClipboard>
-#include <QLabel>
-#include <QTimer>
-
 #include "mocap/mocap_manager.h"
-#include "ui_mocap_manager.h"
-#include "mocap/fake_mocap_dialog.h"
-#include "all/mavlink.h"
-#include "hardware_io/generic_port.h"
-#include <QtMath>
-#include <QGraphicsOpacityEffect>
-#include <QScrollBar>
-#include <QHeaderView>
-#include <QTreeWidget>
-#include <QTreeWidgetItem>
-#include <QCheckBox>
-#include <QGridLayout>
-#include <QLabel>
-#include <QComboBox>
-#include <QPushButton>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-// no extra includes needed; timer declared in header
-#include <QSettings>
-#include <QWindow>
-#include "plot/plot_signal_registry.h"
+#include "general/widget_helpers.h"
+#include "hardware_io/connection_manager.h"
+#include "hardware_io/joystick_manager.h"
 #include "plot/plot_signal_ui_helpers.h"
+#include <QCloseEvent>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QHeaderView>
+#include <QListWidget>
+#include <QNetworkInterface>
+#include <QPainter>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSplitter>
+#include <QStyledItemDelegate>
+#include <QTreeWidget>
+#include <QPushButton>
+#include <QLabel>
+#include <QLineEdit>
 
-//IPv4 RegEx
-QRegularExpression regexp_IPv4("(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)");
-
-// IPv6 RegEx
-QRegularExpression regexp_IPv6("("
-    "([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|"         // 1:2:3:4:5:6:7:8
-    "([0-9a-fA-F]{1,4}:){1,7}:|"                        // 1::                              1:2:3:4:5:6:7::
-    "([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|"        // 1::8             1:2:3:4:5:6::8  1:2:3:4:5:6::8
-    "([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|" // 1::7:8           1:2:3:4:5::7:8  1:2:3:4:5::8
-    "([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|" // 1::6:7:8         1:2:3:4::6:7:8  1:2:3:4::8
-    "([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|" // 1::5:6:7:8       1:2:3::5:6:7:8  1:2:3::8
-    "([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|" // 1::4:5:6:7:8     1:2::4:5:6:7:8  1:2::8
-    "[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|"      // 1::3:4:5:6:7:8   1::3:4:5:6:7:8  1::8
-    ":((:[0-9a-fA-F]{1,4}){1,7}|:)|"                    // ::2:3:4:5:6:7:8  ::2:3:4:5:6:7:8 ::8       ::
-    "fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|"    // fe80::7:8%eth0   fe80::7:8%1     (link-local IPv6 addresses with zone index)
-    "::(ffff(:0{1,4}){0,1}:){0,1}"
-    "((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}"
-    "(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|"         // ::255.255.255.255   ::ffff:255.255.255.255  ::ffff:0:255.255.255.255  (IPv4-mapped IPv6 addresses and IPv4-translated addresses)
-    "([0-9a-fA-F]{1,4}:){1,4}:"
-    "((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}"
-    "(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])"          // 2001:db8:3:4::192.0.2.33  64:ff9b::192.0.2.33 (IPv4-Embedded IPv6 Address)
-    ")");
-
-
-void __copy_data(mocap_data_t& buff_out, mocap_data_t& buff_in)
+namespace
 {
-    buff_out = buff_in;
-    return;
-}
-void __copy_data(optitrack_message_t& buff_out, optitrack_message_t& buff_in)
+constexpr int staleMs = 1000;
+bool staleFrame(const MocapFrame &f)
 {
-    buff_out = buff_in;
-    return;
+    return QDateTime::currentMSecsSinceEpoch() - f.time_ms > staleMs;
 }
 
-void __copy_data(optitrack_message_t& buff_out, mocap_data_t& buff_in)
+QString frequency(const MocapFrame &f)
 {
-    buff_out.id = buff_in.id;
-    buff_out.trackingValid = buff_in.trackingValid;
-    buff_out.qw = buff_in.qw;
-    buff_out.qx = buff_in.qx;
-    buff_out.qy = buff_in.qy;
-    buff_out.qz = buff_in.qz;
-    buff_out.x = buff_in.x;
-    buff_out.y = buff_in.y;
-    buff_out.z = buff_in.z;
-    return;
+    return staleFrame(f) ? QStringLiteral("—") : QString::number(f.freq_hz, 'f', 1);
 }
 
-void __copy_data(mocap_data_t& buff_out, optitrack_message_t& buff_in)
+QString tracking(const MocapFrame &f)
 {
-    buff_out.id = buff_in.id;
-    buff_out.trackingValid = buff_in.trackingValid;
-    buff_out.qw = buff_in.qw;
-    buff_out.qx = buff_in.qx;
-    buff_out.qy = buff_in.qy;
-    buff_out.qz = buff_in.qz;
-    buff_out.x = buff_in.x;
-    buff_out.y = buff_in.y;
-    buff_out.z = buff_in.z;
-    mocap_optitrack::toEulerAngle(buff_in, buff_out.roll, buff_out.pitch, buff_out.yaw);
-    return;
+    if (staleFrame(f))
+        return QObject::tr("Stale");
+    return f.trackingValid ? QObject::tr("Tracking valid") : QObject::tr("Tracking invalid");
 }
 
-void __rotate_YUP2NED(optitrack_message_t& buff_in)
+QString frameName(int id)
 {
-    optitrack_message_t tmp = buff_in;
-
-    //buff_in.x = tmp.x;
-    buff_in.y = tmp.z;
-    buff_in.z = -tmp.y;
-
-    //buff_in.qw = tmp.qw;
-    //buff_in.qx = tmp.qx;
-    buff_in.qy = tmp.qz;
-    buff_in.qz = -tmp.qy;
-    return;
+    return QObject::tr("Frame %1").arg(id);
+}
+QString messageName(int type)
+{
+    return type == mocap_relay_settings::mavlink_odometry ? QStringLiteral("ODOMETRY")
+                                                          : QStringLiteral("VISION_POSITION_ESTIMATE");
 }
 
-void __rotate_ZUP2NED(optitrack_message_t& buff_in)
+// Keep the wrapped form and its buttons reachable even when a short
+// window needs a vertical scrollbar. The splitter can still shrink to fit.
+class FormScrollArea final : public QScrollArea
 {
-    optitrack_message_t tmp = buff_in;
-
-    //buff_in.x = tmp.x;
-    buff_in.y = -tmp.y;
-    buff_in.z = -tmp.z;
-
-    //buff_in.qw = tmp.qw;
-    //buff_in.qx = tmp.qx;
-    buff_in.qy = -tmp.qy;
-    buff_in.qz = -tmp.qz;
-    return;
-}
-
-
-mocap_data_aggegator::mocap_data_aggegator(QObject* parent)
-: QObject(parent)
-{
-    mutex = new QMutex;
-    cleanup_timer_ = new QTimer(this);
-    connect(cleanup_timer_, &QTimer::timeout, this, &mocap_data_aggegator::cleanup_stale_frames);
-    cleanup_timer_->start(5000); // Check every 5 seconds
-}
-
-mocap_data_aggegator::~mocap_data_aggegator()
-{
-    if (cleanup_timer_) {
-        cleanup_timer_->stop();
-    }
-    delete mutex;
-}
-
-void mocap_data_aggegator::clear(void)
-{
-    mutex->lock();
-    if (frame_ids_.size() > 0)
+public:
+    QSize minimumSizeHint() const override
     {
-        frame_ids_.clear();
-        frames_.clear();
-        frame_id_to_index_.clear();
-        last_time_ms_.clear();
+        auto size = QScrollArea::minimumSizeHint();
+        if (widget())
+            size.setWidth(qMax(widget()->minimumWidth(), widget()->minimumSizeHint().width()) +
+                          verticalScrollBar()->sizeHint().width());
+        return size;
     }
-    mutex->unlock();
-    emit frame_ids_updated({});
+};
+
+QScrollArea *scrollPage(QWidget *content)
+{
+    auto *area = new FormScrollArea;
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    area->setWidget(content);
+    return area;
 }
 
-void mocap_data_aggegator::cleanup_stale_frames()
+QComboBox *combo(const QStringList &items = {})
 {
-    mutex->lock();
-    uint64_t current_time = QDateTime::currentMSecsSinceEpoch();
-    const uint64_t timeout_ms = 30000; // 30 seconds
-    QVector<int> ids_to_remove;
+    auto *box = new QComboBox;
+    box->addItems(items);
+    if (items.isEmpty()) {
+        // Dynamic device names must not dictate the width of the whole pane.
+        box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        box->setMinimumContentsLength(11);
+        QObject::connect(box, &QComboBox::currentTextChanged, box, &QWidget::setToolTip);
+    } else {
+        // Let the form wrap before clipping a known choice, including the longest one.
+        box->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+        box->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    }
+    return box;
+}
 
-    for (auto it = last_time_ms_.begin(); it != last_time_ms_.end(); ++it) {
-        if (current_time - it.value() > timeout_ms) {
-            ids_to_remove.append(it.key());
+QLabel *hint()
+{
+    auto *label = new QLabel;
+    label->setWordWrap(true);
+    label->setTextFormat(Qt::PlainText);
+    label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    return label;
+}
+
+class SettingsForm final : public QFormLayout
+{
+public:
+    SettingsForm()
+    {
+        setFieldGrowthPolicy(AllNonFixedFieldsGrow);
+        setRowWrapPolicy(WrapLongRows);
+        setVerticalSpacing(10);
+        setHorizontalSpacing(0);
+    }
+
+    using QFormLayout::addRow;
+    void addRow(const QString &text, QWidget *field)
+    {
+        // Include the gap in the label's measured width. Otherwise WrapLongRows
+        // can take the gap out of the field just before the row wraps.
+        auto *label = new QLabel(text);
+        label->setContentsMargins(0, 0, 10, 0);
+        label->setBuddy(field);
+        QFormLayout::addRow(label, field);
+    }
+};
+
+int currentId(QListWidget *view, int fallback = -1)
+{
+    return view->currentItem() ? view->currentItem()->data(Qt::UserRole).toInt() : fallback;
+}
+
+// Reconcile by ID. Keep existing items, scroll position and selection on live updates.
+template <typename Populate>
+void syncRows(QListWidget *list, const QList<int> &ids, Populate populate, bool selectFirst = true)
+{
+    QSignalBlocker blocker(list);
+    const int selected = currentId(list);
+    int row = 0, restore = -1;
+    for (int id : ids) {
+        while (list->item(row) && list->item(row)->data(Qt::UserRole).toInt() < id)
+            delete list->takeItem(row);
+        if (!list->item(row) || list->item(row)->data(Qt::UserRole).toInt() != id) {
+            auto *item = new QListWidgetItem;
+            item->setData(Qt::UserRole, id);
+            list->insertItem(row, item);
         }
+        populate(list->item(row), id);
+        if (id == selected)
+            restore = row;
+        ++row;
     }
-
-    if (!ids_to_remove.isEmpty()) {
-        for (int id : ids_to_remove) {
-            int index = frame_id_to_index_.value(id, -1);
-            if (index >= 0 && index < frames_.size()) {
-                frames_.removeAt(index);
-                frame_ids_.removeAll(id);
-                frame_id_to_index_.remove(id);
-                last_time_ms_.remove(id);
-
-                // Update indices for remaining frames
-                for (int i = index; i < frames_.size(); ++i) {
-                    frame_id_to_index_[frames_[i].id] = i;
-                }
-            }
-        }
-        emit frame_ids_updated(frame_ids_);
-    }
-    mutex->unlock();
+    while (list->count() > row)
+        delete list->takeItem(row);
+    if (restore < 0 && row && selectFirst)
+        restore = 0;
+    if (list->currentRow() != restore)
+        list->setCurrentRow(restore);
 }
 
-void mocap_data_aggegator::update(QVector<optitrack_message_t> incoming_data, mocap_rotation rotation)
+class FrameRow final : public QStyledItemDelegate
 {
-    mutex->lock();
-    bool frame_ids_updated_ = false;
-    QVector<mocap_data_t> updated_frames;
-    uint64_t timestamp = QDateTime::currentMSecsSinceEpoch();
-    foreach(auto msg, incoming_data)
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    enum Role { Frequency = Qt::UserRole + 1, State, Age, Valid, Stale };
+    QSize sizeHint(const QStyleOptionViewItem &o, const QModelIndex &) const override
     {
-        optitrack_message_t msg_NED = msg;
-        switch (rotation) {
-        case YUP2NED:
-            __rotate_YUP2NED(msg_NED);
-            break;
-        case ZUP2NED:
-            __rotate_ZUP2NED(msg_NED);
-            break;
-        default:
-            break;
-        }
-        int new_frame_ind = frame_id_to_index_.value(msg.id, -1);
-
-        mocap_data_t frame{};
-        frame.sequence = revision_ + 1;
-        if (new_frame_ind < 0) //frame is actually brand new
-        {
-            frame_ids_.push_back(msg_NED.id);
-            frame_id_to_index_[msg_NED.id] = frames_.size();
-            frame_ids_updated_ = true;
-
-            __copy_data(frame, msg_NED);
-            frame.time_ms = timestamp;
-            // initialize frequency tracking
-            uint64_t prev = last_time_ms_.value(msg_NED.id, 0);
-            if (prev > 0)
-            {
-                double dt = static_cast<double>(timestamp - prev) / 1000.0;
-                if (dt > 0.0) frame.freq_hz = 1.0 / dt;
-            }
-            last_time_ms_[msg_NED.id] = timestamp;
-            frames_.push_back(frame);
-        }
-        else //we have seen this frame id before
-        {
-            __copy_data(frame, msg_NED);
-            frame.time_ms = timestamp;
-            // frequency estimate with EMA smoothing
-            uint64_t prev = last_time_ms_.value(msg_NED.id, 0);
-            if (prev > 0)
-            {
-                double dt = static_cast<double>(timestamp - prev) / 1000.0;
-                if (dt > 0.0)
-                {
-                    double f = 1.0 / dt;
-                    // smooth with previous displayed value if available
-                    double prev_f = frames_[new_frame_ind].freq_hz;
-                    // alpha controls responsiveness: 0.2 mildly smooth
-                    const double alpha = 0.2;
-                    frame.freq_hz = (prev_f > 0.0) ? (alpha * f + (1.0 - alpha) * prev_f) : f;
-                }
-            }
-            last_time_ms_[msg_NED.id] = timestamp;
-            __copy_data(frames_[new_frame_ind], frame);
-        }
-        updated_frames.push_back(frame);
-
+        return {1, 2 * o.fontMetrics.height() + 18};
     }
-    const auto ids = frame_ids_updated_ ? frame_ids_ : QVector<int>{};
-    if (!updated_frames.empty()) {
-        ++revision_;
-        changed_.wakeAll();
-    }
-    mutex->unlock();
-    if (frame_ids_updated_) emit frame_ids_updated(ids);
-    if (!updated_frames.empty()) emit frames_updated(updated_frames);
-}
-
-void mocap_data_aggegator::wait_for_update(quint64 &revision)
-{
-    QMutexLocker lock(mutex);
-    // The timeout only checks for shutdown. A frame wakes relays immediately.
-    while (revision == revision_ && !QThread::currentThread()->isInterruptionRequested())
-        changed_.wait(mutex, 100);
-    revision = revision_;
-}
-
-bool mocap_data_aggegator::get_frame(int frame_id, mocap_data_t &frame)
-{
-    // Lock
-    mutex->lock();
-    int frame_index = frame_id_to_index_.value(frame_id, -1);
-    if (frame_index >= 0 && frame_index < frames_.size())
+    void paint(QPainter *p, const QStyleOptionViewItem &o, const QModelIndex &index) const override
     {
-        __copy_data(frame, frames_[frame_index]);
-        // Unlock
-        mutex->unlock();
-        return true;
-    }
-    // Unlock
-    mutex->unlock();
-    return false;
-}
-QVector<int> mocap_data_aggegator::get_ids(void)
-{
-    QVector<int> ids_out;
-    // Lock
-    mutex->lock();
-    ids_out = frame_ids_;
-
-    // Unlock
-    mutex->unlock();
-    return ids_out;
-}
-
-
-mocap_thread::mocap_thread(QObject* parent, generic_thread_settings *new_settings)
-    : generic_thread(parent, new_settings)
-{
-}
-
-mocap_thread::~mocap_thread()
-{
-    if (optitrack != NULL)
-    {
-        delete optitrack;
-        optitrack = nullptr;
-    }
-}
-
-void mocap_thread::update_settings(mocap_settings* mocap_new_settings)
-{
-    mutex->lock();
-    mocap_settings_ = *mocap_new_settings;
-    mutex->unlock();
-}
-
-// ----------------- Fake MOCAP Thread -----------------
-fake_mocap_thread::fake_mocap_thread(QObject* parent, generic_thread_settings* new_settings)
-    : generic_thread(parent, new_settings)
-{
-    timer_.start();
-    generic_thread::start(generic_thread_settings_.priority);
-}
-
-fake_mocap_thread::~fake_mocap_thread() {}
-
-void fake_mocap_thread::update_settings(const fake_mocap_settings& settings)
-{
-    mutex->lock();
-    enabled_ = settings.enabled;
-    period_s_ = settings.period_s;
-    radius_m_ = settings.radius_m;
-    frame_id_ = settings.frame_id;
-    mutex->unlock();
-}
-
-void fake_mocap_thread::run()
-{
-    while (!(QThread::currentThread()->isInterruptionRequested()))
-    {
-        // Read config snapshot
-    mutex->lock();
-    const bool enabled = enabled_;
-    const double T = period_s_ > 0.01 ? period_s_ : 30.0;
-    const double R = radius_m_ >= 0.0 ? radius_m_ : 1.0;
-    const int id = frame_id_;
-    mutex->unlock();
-
-        if (enabled)
-        {
-            // Maintain state to detect enable transitions so we can restart the local timer
-            static bool was_enabled = false;
-            if (enabled && !was_enabled) {
-                timer_.restart();
-                was_enabled = true;
-            } else if (!enabled) {
-                was_enabled = false;
-            }
-
-            const double t = static_cast<double>(timer_.elapsed()) / 1000.0; // seconds since enabled
-            // Phase durations (make them proportional but bounded)
-            const double takeoff_dur = qBound(3.0, T * 1.2, 5.0); // seconds to ascend from ground to flight altitude
-            const double ramp_dur = qBound(2.0, T * 0.8, 3.0);     // seconds to move radially out/in
-            const int revolutions = 3;
-            const double circle_dur = T * static_cast<double>(revolutions);
-            const double landing_dur = takeoff_dur;
-
-            const double phase_total = takeoff_dur + ramp_dur + circle_dur + ramp_dur + landing_dur;
-
-            // Loop the whole mission sequence repeatedly
-            const double tseq = std::fmod(t, phase_total);
-
-            // Trajectory state to compute position and yaw (vehicle facing direction of motion)
-            double x = 0.0, y = 0.0, z = 0.0, yaw = 0.0;
-            const double ang0 = 0.0; // starting angular offset for the circle (starts at +X axis)
-            const double omega = (T > 0.0) ? (2.0 * M_PI / T) : 0.0;
-
-            if (tseq < takeoff_dur) {
-                // Takeoff: vertical from (0,0,0) to (0,0,-1)
-                double s = qBound(0.0, tseq / takeoff_dur, 1.0);
-                x = 0.0; y = 0.0; z = - s * 1.0; // z negative is altitude -1m
-                // Face the initial tangent direction so orientation is ready for circle
-                yaw = ang0 + M_PI_2; // tangent at start (pi/2)
-            }
-            else if (tseq < takeoff_dur + ramp_dur) {
-                // Radial ramp-out: move from center to circle radius at z=-1
-                double s = qBound(0.0, (tseq - takeoff_dur) / ramp_dur, 1.0);
-                double r = s * R;
-                double ang = ang0; // keep angle fixed during radial ramp
-                x = r * qCos(ang);
-                y = r * qSin(ang);
-                z = -1.0;
-                // velocity is radial outward -> yaw points along velocity
-                double vx = (R / qMax(ramp_dur, 1e-6)) * qCos(ang);
-                double vy = (R / qMax(ramp_dur, 1e-6)) * qSin(ang);
-                yaw = std::atan2(vy, vx);
-            }
-            else if (tseq < takeoff_dur + ramp_dur + circle_dur) {
-                // Circular laps: tangent yaw (facing direction of motion)
-                double t_circle = tseq - (takeoff_dur + ramp_dur);
-                double ang = ang0 + omega * t_circle;
-                x = R * qCos(ang);
-                y = R * qSin(ang);
-                z = -1.0;
-                // Tangent velocity: compute yaw from velocity vector
-                double vx = -R * omega * qSin(ang);
-                double vy =  R * omega * qCos(ang);
-                // If radius is zero, fallback
-                if (qFuzzyIsNull(R) && qFuzzyIsNull(vx) && qFuzzyIsNull(vy)) yaw = ang0 + M_PI_2;
-                else yaw = std::atan2(vy, vx);
-            }
-            else if (tseq < takeoff_dur + ramp_dur + circle_dur + ramp_dur) {
-                // Radial ramp-in: move from circle radius back toward center at z=-1
-                double s = qBound(0.0, (tseq - (takeoff_dur + ramp_dur + circle_dur)) / ramp_dur, 1.0);
-                // final angle at the end of circle
-                double ang_end = ang0 + omega * circle_dur;
-                double r = (1.0 - s) * R; // shrink radius to zero
-                x = r * qCos(ang_end);
-                y = r * qSin(ang_end);
-                z = -1.0;
-                // radial inward velocity
-                double vx = - (R / qMax(ramp_dur, 1e-6)) * qCos(ang_end);
-                double vy = - (R / qMax(ramp_dur, 1e-6)) * qSin(ang_end);
-                yaw = std::atan2(vy, vx);
-            }
-            else {
-                // Landing: vertical from (0,0,-1) back to (0,0,0)
-                double s = qBound(0.0, (tseq - (takeoff_dur + ramp_dur + circle_dur + ramp_dur)) / landing_dur, 1.0);
-                x = 0.0; y = 0.0; z = -1.0 + s * 1.0; // climb to ground (0)
-                // Keep yaw as the last tangent direction
-                double ang_last = ang0 + omega * circle_dur;
-                yaw = ang_last + M_PI_2;
-            }
-
-            // Compose quaternion that represents yaw-only orientation (no roll/pitch)
-            double cy = std::cos(yaw * 0.5);
-            double sy = std::sin(yaw * 0.5);
-            optitrack_message_t msg;
-            msg.id = id;
-            msg.trackingValid = true;
-            msg.x = x;
-            msg.y = y;
-            msg.z = z;
-            msg.qw = cy;
-            msg.qx = 0.0;
-            msg.qy = 0.0;
-            msg.qz = sy;
-
-            QVector<optitrack_message_t> batch{msg};
-            emit update(batch, mocap_rotation::NONE); // already in desired frame
-        }
-
-        sleep(std::chrono::nanoseconds{static_cast<uint64_t>(1.0E9/static_cast<double>(generic_thread_settings_.update_rate_hz))});
-    }
-}
-void mocap_thread::get_settings(mocap_settings* settings_out_)
-{
-    mutex->lock();
-    *settings_out_ = mocap_settings_;
-    mutex->unlock();
-}
-
-bool mocap_thread::start(mocap_settings* mocap_new_settings)
-{
-    if (optitrack == NULL) optitrack = new mocap_optitrack();
-    else
-    {
-        delete optitrack;
-        optitrack = new mocap_optitrack();
-    }
-
-    QNetworkInterface interface;
-
-    if (!optitrack->get_network_interface(interface, mocap_new_settings->host_address)) // guess ip address if provided invalid ip
-    {
-        if (!optitrack->guess_optitrack_network_interface(interface)) return false;
-    }
-
-    // debug output to help track what interface and addresses are being used
-    // debug output to help track what interface and addresses are being used
-    qDebug() << "[mocap_thread::start] requested host_address=" << mocap_new_settings->host_address
-             << " local_address=" << mocap_new_settings->local_address
-             << " local_port=" << mocap_new_settings->local_port
-             << " multicast=" << mocap_new_settings->multicast_address;
-    qDebug() << "[mocap_thread::start] selected interface name=" << interface.name()
-             << " flags=" << interface.flags()
-             << " hwaddr=" << interface.hardwareAddress();
-    // print all addresses assigned to this iface
-    foreach (const QNetworkAddressEntry &entry, interface.addressEntries()) {
-        qDebug() << "    iface entry:" << entry.ip().toString() << entry.netmask().toString();
-    }
-
-    if (!optitrack->create_optitrack_data_socket(interface, mocap_new_settings->local_address, mocap_new_settings->local_port, mocap_new_settings->multicast_address)) return false;
-
-    update_settings(mocap_new_settings);
-    connect(optitrack, &mocap_optitrack::data_available, optitrack, [this] {
-        QVector<optitrack_message_t> messages;
-        while (!isInterruptionRequested() && optitrack->read_message(messages)) {
-            has_received_data_ = true;
-            QMutexLocker lock(mutex);
-            const auto rotation = mocap_settings_.data_rotation;
-            lock.unlock();
-            emit update(messages, rotation);
-            messages.clear();
-        }
-    }, Qt::DirectConnection);
-    optitrack->moveToThread(this);
-    generic_thread::start(generic_thread_settings_.priority);
-    return true;
-}
-
-void mocap_thread::run()
-{
-    exec();
-    optitrack->moveToThread(thread());
-}
-
-mocap_relay_thread::mocap_relay_thread(QObject *parent, generic_thread_settings *new_settings, mocap_relay_settings *relay_settings_, mocap_data_aggegator** mocap_data_ptr_)
-    : generic_thread(parent, new_settings)
-{
-    relay_settings = new mocap_relay_settings();
-    update_settings(relay_settings_);
-    if (*(mocap_data_ptr_) != NULL)
-    {
-        mocap_data_ptr = mocap_data_ptr_;
-        mocap_data_t existing{};
-        if ((*mocap_data_ptr)->get_frame(relay_settings->frameid, existing))
-            initialSequence_ = existing.sequence;
-        generic_thread::start(generic_thread_settings_.priority);        
-    }
-
-}
-
-mocap_relay_thread::~mocap_relay_thread()
-{
-    delete relay_settings;
-    mocap_data_ptr = nullptr;
-}
-
-void mocap_relay_thread::update_settings(mocap_relay_settings* relay_new_settings)
-{
-    mutex->lock();
-    *relay_settings = *relay_new_settings;
-    mutex->unlock();
-}
-void mocap_relay_thread::get_settings(mocap_relay_settings* settings_out_)
-{
-    mutex->lock();
-    *settings_out_ = *relay_settings;
-    mutex->unlock();
-}
-
-void mocap_relay_thread::run()
-{
-    StreamClock cadence;
-    quint64 revision = 0, consumed = initialSequence_;
-    while (!isInterruptionRequested()) {
-        QMutexLocker lock(mutex);
-        const auto hz = relay_settings->update_rate_hz;
-        lock.unlock();
-        if (hz) cadence.wait(hz);
-        else (*mocap_data_ptr)->wait_for_update(revision);
-        if (isInterruptionRequested()) return;
-        lock.relock();
-        mocap_data_t data{};
-        if (!(*mocap_data_ptr)->get_frame(relay_settings->frameid, data) ||
-            data.sequence == consumed) continue;
-        consumed = data.sequence;
-        if (!data.trackingValid) continue;
-        const auto bytes = pack_most_recent_msg(data);
-        if (bytes.isEmpty()) continue;
-        lock.unlock();
-        emit write_to_port(bytes);
-    }
-}
-
-QByteArray mocap_relay_thread::pack_most_recent_msg(mocap_data_t data)
-{    
-    thread_local mavlink_status_t txStatus{};
-    mavlink_message_t msg;
-
-    switch (relay_settings->msg_option) {
-    case mocap_relay_settings::mavlink_odometry:
-    {
-        mavlink_odometry_t odo{};
-        odo.time_usec = data.time_ms*1E3;
-        odo.x = data.x;
-        odo.y = data.y;
-        odo.z = data.z;
-        odo.q[0] = data.qw;
-        odo.q[1] = data.qx;
-        odo.q[2] = data.qy;
-        odo.q[3] = data.qz;
-        odo.frame_id = data.id;
-        if (data.trackingValid) odo.quality = 100;
-        else odo.quality = -1;
-
-        mavlink_msg_odometry_encode_status(relay_settings->sysid, relay_settings->compid, &txStatus, &msg, &odo);
-        break;
-    }
-    case mocap_relay_settings::mavlink_vision_position_estimate:
-    {
-        mavlink_vision_position_estimate_t vpe{};
-        vpe.usec = data.time_ms*1E3;
-        vpe.x = data.x;
-        vpe.y = data.y;
-        vpe.z = data.z;
-        vpe.roll = data.roll;
-        vpe.pitch = data.pitch;
-        vpe.yaw = data.yaw;
-
-        mavlink_msg_vision_position_estimate_encode_status(relay_settings->sysid, relay_settings->compid, &txStatus, &msg, &vpe);
-        break;
-    }}
-
-    // Use a larger buffer to prevent overflow (MAVLINK_MAX_PACKET_LEN is typically 280)
-    char buf[MAVLINK_MAX_PACKET_LEN] = {0};
-    unsigned len = mavlink_msg_to_send_buffer((uint8_t*)buf, &msg);
-
-    // Safety check - ensure we don't exceed buffer size
-    if (len > MAVLINK_MAX_PACKET_LEN) {
-        qWarning() << "MAVLink message too large:" << len << "bytes, truncating";
-        len = MAVLINK_MAX_PACKET_LEN;
-    }
-
-    QByteArray data_out(buf, len);
-    return data_out;
-}
-
-
-
-mocap_data_inspector_thread::mocap_data_inspector_thread(QObject* parent, generic_thread_settings *new_settings)
-    : generic_thread(parent, new_settings)
-{
-    start(generic_thread_settings_.priority);
-}
-
-mocap_data_inspector_thread::~mocap_data_inspector_thread()
-{
-
-}
-
-void mocap_data_inspector_thread::new_data_available(void)
-{
-    mutex->lock();
-    new_data_available_ = true;
-    mutex->unlock();
-}
-
-void mocap_data_inspector_thread::reset(void)
-{
-    mutex->lock();
-    new_data_available_ = false;
-    mutex->unlock();
-}
-
-void mocap_data_inspector_thread::run()
-{
-    while (!(QThread::currentThread()->isInterruptionRequested()))
-    {
-        mutex->lock();
-        //check if new data is available (may not be the case if this thread is faster)
-        if (new_data_available_) emit time_to_update();
-        new_data_available_ = false;
-        mutex->unlock();
-        sleep(std::chrono::nanoseconds{static_cast<uint64_t>(1.0E9/static_cast<double>(generic_thread_settings_.update_rate_hz))});
-    }
-}
-
-
-mocap_manager::mocap_manager(QWidget *parent)
-    : QWidget(parent)
-    , ui(new Ui::mocap_manager)
-{
-    ui->setupUi(this);
-    setWindowFlags(Qt::Window);
-    setWindowIcon(QIcon(":/resources/Images/Logo/KGC_Logo.png"));
-    setWindowTitle("Motion Capture Manager");
-    ui->stackedWidget_main_scroll_window->setCurrentIndex(0);
-
-    // Make display fields non-interactive and set minimum widths
-    QStringList displayFields = {"fld_time", "fld_freq", "fld_x", "fld_y", "fld_z", "fld_qx", "fld_qy", "fld_qz", "fld_qw", "fld_roll", "fld_pitch", "fld_yaw"};
-    QFontMetrics fm(font());
-    int minWidth = fm.horizontalAdvance("-000.000000") + 20; // Padding for negative numbers and decimals
-    for (const QString& name : displayFields) {
-        if (auto field = findChild<QLineEdit*>(name)) {
-            field->setFocusPolicy(Qt::NoFocus);
-            field->setReadOnly(true);
-            field->setMinimumWidth(minWidth);
-        }
-    }
-
-    // Set minimum window size to accommodate content
-    setMinimumSize(900, 700);
-
-    // mutex = new QMutex;
-    mocap_data = new mocap_data_aggegator(this);
-
-    // Connect frame IDs updates to relay combo box
-    connect(mocap_data, &mocap_data_aggegator::frame_ids_updated, this, &mocap_manager::update_relay_mocap_frame_ids, Qt::QueuedConnection);
-
-    // Start fake mocap node (disabled by default; can be toggled later via settings)
-    {
-        generic_thread_settings fake_thr_set;
-        fake_thr_set.update_rate_hz = 60; // smooth circle
-        fake_thr_set.priority = QThread::NormalPriority;
-        fake_mocap_thread_ = new fake_mocap_thread(this, &fake_thr_set);
-        fake_mocap_thread_->update_settings(fake_settings_);
-        connect(fake_mocap_thread_, &fake_mocap_thread::update, mocap_data, &mocap_data_aggegator::update, Qt::DirectConnection);
-    }
-
-    ui->cmbx_host_address->setEditable(true);
-    ui->cmbx_local_address->setEditable(true);
-    ui->cmbx_local_port->setEditable(true);
-    ui->cmbx_multicast_address->setEditable(true);
-
-    ui->cmbx_host_address->setValidator(new QRegularExpressionValidator(regexp_IPv4,this));
-    ui->cmbx_local_address->setValidator(new QRegularExpressionValidator(regexp_IPv4,this));
-    ui->cmbx_multicast_address->setValidator(new QRegularExpressionValidator(regexp_IPv4,this));
-
-    ui->cmbx_multicast_address->addItems(QStringList({MULTICAST_ADDRESS, "224.0.0.1"}));
-
-    ui->cmbx_local_port->setValidator(new QIntValidator(0, 65535, this));
-    ui->cmbx_local_port->addItems(QStringList(\
-        {QString::number(PORT_DATA),\
-        QString::number(PORT_COMMAND)}));
-    ui->cmbx_local_port->setCurrentIndex(0);
-
-    ui->cmbx_connection_priority->addItems(widget_helpers::Priority::keys);
-    ui->cmbx_connection_priority->setCurrentIndex(widget_helpers::Priority::index(QThread::TimeCriticalPriority));
-
-    QStringList def_rotations = {\
-                                "NONE",\
-                                "Y-UP to NED",\
-                                "Z-UP to NED"
-    };
-    ui->cmbx_connection_rotation->addItems(def_rotations);
-    ui->cmbx_connection_rotation->setCurrentIndex(0);
-    // End of Open Data Socket Pannel //
-
-
-    // Start of MOCAP Data Inspector Pannel //
-    ui->cmbx_refresh_priority->addItems(widget_helpers::Priority::keys);
-    ui->cmbx_refresh_priority->setCurrentIndex(widget_helpers::Priority::index(QThread::NormalPriority));
-    ui->txt_refresh_rate->setValidator( new QIntValidator(1, 120, this) );
-
-    ui->groupBox_not_active->setEnabled(true);
-    ui->groupBox_active->setEnabled(false);
-    auto applyGroupDimming = [this]() {
-        auto setDim = [](QWidget* w, bool dim) {
-            if (!w) return;
-            QGraphicsOpacityEffect* eff = qobject_cast<QGraphicsOpacityEffect*>(w->graphicsEffect());
-            if (!eff) { eff = new QGraphicsOpacityEffect(w); w->setGraphicsEffect(eff); }
-            eff->setOpacity(dim ? 0.4 : 1.0);
+        p->save();
+        const auto &palette = o.palette;
+        widget_helpers::PanelStyle::paintDataRow(p, o);
+        p->setPen(palette.color(QPalette::Text));
+        p->setFont(o.font);
+        QRect line = o.rect.adjusted(10, 8, -10, -8);
+        line.setHeight(o.fontMetrics.height());
+        auto draw = [&](QString left, QString right) {
+            int width = qMin(line.width() / 2, o.fontMetrics.horizontalAdvance(right) + 4);
+            p->drawText(line, Qt::AlignRight | Qt::AlignVCenter,
+                        o.fontMetrics.elidedText(right, Qt::ElideRight, width));
+            p->drawText(line, Qt::AlignLeft | Qt::AlignVCenter,
+                        o.fontMetrics.elidedText(left, Qt::ElideRight, line.width() - width - 5));
         };
-        setDim(ui->groupBox_not_active, !ui->groupBox_not_active->isEnabled());
-        setDim(ui->groupBox_active, !ui->groupBox_active->isEnabled());
-    };
-    applyGroupDimming();
-    // Store for reuse
-    connect(ui->groupBox_not_active, &QGroupBox::toggled, this, [applyGroupDimming](bool){ applyGroupDimming(); });
-    connect(ui->groupBox_active, &QGroupBox::toggled, this, [applyGroupDimming](bool){ applyGroupDimming(); });
-    // End of MOCAP Data Inspector Pannel //
-    // Mocap inspector tree is now defined in the UI file
-    if (ui->tree_mocap_detail) {
-        mocapTree_ = ui->tree_mocap_detail;
-        mocapTree_->header()->setStretchLastSection(true);
-        mocapTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-        mocapTree_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
-        mocapTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-        mocapTree_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        // Ensure column 0 (Name) never shrinks below its header text width
-        QFontMetrics fm(mocapTree_->font());
-        int headerMin = fm.horizontalAdvance(mocapTree_->headerItem()->text(0)) + 24; // padding
-        mocapTree_->header()->setMinimumSectionSize(headerMin);
-        mocapTree_->setColumnWidth(0, headerMin);
+        draw(index.data().toString(), index.data(Frequency).toString());
+        line.translate(0, line.height() + 2);
+        const int radius = qMax(3, line.height() / 5);
+        const QColor color = index.data(Stale).toBool()   ? palette.color(QPalette::Mid)
+                             : index.data(Valid).toBool() ? QColor("#269966")
+                                                          : QColor("#db5656");
+        p->setRenderHint(QPainter::Antialiasing);
+        p->setBrush(color);
+        p->setPen(Qt::NoPen);
+        p->drawEllipse(QPoint(line.left() + radius, line.center().y()), radius, radius);
+        line.adjust(2 * radius + 6, 0, 0, 0);
+        p->setPen(palette.color(QPalette::Text));
+        p->setOpacity(.85);
+        draw(index.data(State).toString(), index.data(Age).toString());
+        p->restore();
     }
+};
 
-    // Ensure scroll area resizes properly
-    if (auto scroll = findChild<QScrollArea*>("scrollArea")) {
-        scroll->setWidgetResizable(true);
-    }
-
-    // Keep mocap inspector checkboxes in sync with Plotting Manager deletions
-    auto* reg = &PlotSignalRegistry::instance();
-    connect(reg, &PlotSignalRegistry::signalsChanged, this, &mocap_manager::onRegistrySignalsChanged);
-
-    // Always append samples for tagged mocap signals in the background,
-    // regardless of whether the inspector view is visible
-    connect(mocap_data, &mocap_data_aggegator::frames_updated,
-        this, &mocap_manager::onFramesUpdatedBackground,
-        Qt::DirectConnection);
-
-    // Start of MOCAP Relay Pannel //
-    ui->cmbx_relay_priority->addItems(widget_helpers::Priority::keys);
-    ui->cmbx_relay_priority->setCurrentIndex(widget_helpers::Priority::index(QThread::TimeCriticalPriority));
-    ui->cmbx_relay_msg_type->addItems(enum_helpers::get_all_keys_list<mocap_relay_settings::mocap_relay_msg_opt>());
-    ui->cmbx_relay_msg_type->setCurrentIndex(static_cast<int>(mocap_relay_settings::mocap_relay_msg_opt::mavlink_vision_position_estimate));
-
-    ui->btn_relay_delete->setVisible(false);
-    ui->btn_relay_add->setVisible(false);
-
-    ui->tableWidget_mocap_relay->setColumnCount(7);
-    ui->tableWidget_mocap_relay->setSortingEnabled(false);
-    ui->tableWidget_mocap_relay->setSelectionBehavior(QTableWidget::SelectionBehavior::SelectRows);
-    { //frameid
-        QTableWidgetItem *newItem = new QTableWidgetItem("Frame ID");
-        ui->tableWidget_mocap_relay->setHorizontalHeaderItem(0, newItem);
-    }
-    { //sysid
-        QTableWidgetItem *newItem = new QTableWidgetItem("System ID");
-        ui->tableWidget_mocap_relay->setHorizontalHeaderItem(1, newItem);
-    }
-    { //compid
-        QTableWidgetItem *newItem = new QTableWidgetItem("Component ID");
-        ui->tableWidget_mocap_relay->setHorizontalHeaderItem(2, newItem);
-    }
-    { //msg type
-        QTableWidgetItem *newItem = new QTableWidgetItem("Message Type");
-        ui->tableWidget_mocap_relay->setHorizontalHeaderItem(3, newItem);
-    }
-    { //port name
-        QTableWidgetItem *newItem = new QTableWidgetItem("Port");
-        ui->tableWidget_mocap_relay->setHorizontalHeaderItem(4, newItem);
-    }
-    ui->tableWidget_mocap_relay->setHorizontalHeaderItem(5, new QTableWidgetItem("Stream rate"));
-    { //priority
-        QTableWidgetItem *newItem = new QTableWidgetItem("Priority");
-        ui->tableWidget_mocap_relay->setHorizontalHeaderItem(6, newItem);
-    }
-    // End of MOCAP Relay Pannel //
-
-    // Periodic queue metrics updater: keeps Bytes/Frames/FrameAge plots live independently
-    mocapQueueTimer_ = new QTimer(this);
-    connect(mocapQueueTimer_, &QTimer::timeout, this, &mocap_manager::handleQueueMetricsTick);
-    updateQueueTimerFromUi();
-
-    // Load persisted settings/state for mocap manager
-    {
-        QSettings s;
-        s.beginGroup("mocap_manager");
-        // Restore window geometry/state
-        if (s.contains("geometry")) this->restoreGeometry(s.value("geometry").toByteArray());
-        const bool wasMax = s.value("window/maximized", false).toBool();
-        if (wasMax) this->setWindowState(Qt::WindowMaximized);
-
-        // Connection pane
-        ui->btn_connection_ipv6->setChecked(true); // IPv4 label is on ipv6 btn
-        const bool use_ipv6 = s.value("connection/use_ipv6", false).toBool();
-        ui->btn_connection_ipv6->setChecked(!use_ipv6);
-        ui->btn_connection_ipv4->setChecked(use_ipv6);
-        ui->cmbx_multicast_address->setCurrentText(s.value("connection/multicast_address", ui->cmbx_multicast_address->currentText()).toString());
-        ui->cmbx_host_address->setCurrentText(s.value("connection/host_address", ui->cmbx_host_address->currentText()).toString());
-        ui->cmbx_local_address->setCurrentText(s.value("connection/local_address", ui->cmbx_local_address->currentText()).toString());
-        ui->cmbx_local_port->setCurrentText(s.value("connection/local_port", ui->cmbx_local_port->currentText()).toString());
-        ui->cmbx_connection_rotation->setCurrentIndex(s.value("connection/rotation_index", ui->cmbx_connection_rotation->currentIndex()).toInt());
-        ui->cmbx_connection_priority->setCurrentIndex(s.value("connection/priority_index", ui->cmbx_connection_priority->currentIndex()).toInt());
-
-        // Inspector settings
-        ui->cmbx_refresh_priority->setCurrentIndex(s.value("inspector/priority_index", ui->cmbx_refresh_priority->currentIndex()).toInt());
-        ui->txt_refresh_rate->setText(s.value("inspector/refresh_rate_hz", ui->txt_refresh_rate->text()).toString());
-        updateQueueTimerFromUi();
-
-        // Fake mocap settings
-        fake_settings_.enabled = s.value("fake/enabled", fake_settings_.enabled).toBool();
-        fake_settings_.period_s = s.value("fake/period_s", fake_settings_.period_s).toDouble();
-        fake_settings_.radius_m = s.value("fake/radius_m", fake_settings_.radius_m).toDouble();
-        fake_settings_.frame_id = s.value("fake/frame_id", fake_settings_.frame_id).toInt();
-        if (fake_mocap_thread_) fake_mocap_thread_->update_settings(fake_settings_);
-
-        // Relays list
-        const int relayCount = s.value("relay/count", 0).toInt();
-        for (int i = 0; i < relayCount; ++i) {
-            s.beginGroup(QString("relay/%1").arg(i));
-            mocap_relay_settings rs;
-            rs.frameid = s.value("frameid", -1).toInt();
-            rs.Port_Name = s.value("Port_Name", "").toString();
-            rs.msg_option = static_cast<mocap_relay_settings::mocap_relay_msg_opt>(s.value("msg_option", static_cast<int>(rs.msg_option)).toInt());
-            rs.sysid = static_cast<uint8_t>(s.value("sysid", 0).toInt());
-            rs.compid = static_cast<mavlink_enums::mavlink_component_id>(s.value("compid", static_cast<int>(rs.compid)).toInt());
-            rs.update_rate_hz = qBound(0, s.value("update_rate_hz", 40).toInt(), 1000);
-            rs.priority = s.value("priority", rs.priority).toInt();
-            s.endGroup();
-            if (rs.frameid >= 0 && !rs.Port_Name.isEmpty()) {
-                // Create relay thread
-                generic_thread_settings thr;
-                thr.priority = static_cast<QThread::Priority>(rs.priority);
-                mocap_relay_thread* r = new mocap_relay_thread(this, &thr, &rs, &mocap_data);
-                mocap_relay.push_back(r);
-            }
-        }
-        repopulate_relay_table();
-
-        // Ensure address lists match the selected IP family
-        on_btn_connection_local_update_clicked();
-
-        // Reopen connection if previously active (silent)
-        const bool reopen = s.value("connection/was_open", false).toBool();
-        const bool wasVisible = s.value("window/visible", false).toBool();
-        if (reopen) {
-            startConnectionFromUi(true);
-        }
-        if (wasVisible) {
-            this->show();
-        }
-
-        s.endGroup();
-    }
-}
-
-mocap_manager::~mocap_manager()
+QTreeWidget *tree()
 {
-    remove_all(false);
-    emit closed();
-    delete ui;
-    delete mocap_data;
+    auto *view = new QTreeWidget;
+    view->setColumnCount(3);
+    view->setHeaderLabels({QObject::tr("Name"), QObject::tr("Value"), QObject::tr("Plot")});
+    view->setIndentation(16);
+    widget_helpers::PanelStyle::tree(view, widget_helpers::PanelStyle::Tree::Fields);
+    view->header()->setSectionsClickable(false);
+    view->header()->setStretchLastSection(false);
+    view->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    view->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    view->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    return view;
+}
+} // namespace
+
+mocap_manager::mocap_manager(MocapService *service, connection_manager *ports, mavlink_manager *mavlink)
+    : service_(service), ports_(ports), mavlink_(mavlink)
+{
+    setObjectName("mocap_manager");
+    setWindowTitle(tr("Motion Capture Manager"));
+    setWindowIcon(QIcon(":/resources/Images/Logo/KGC_Logo.png"));
+    resize(1180, 680);
+    auto *layout = new QVBoxLayout(this);
+    auto *bar = new QHBoxLayout;
+    layout->addLayout(bar);
+    status_ = new QLabel;
+    status_->setTextFormat(Qt::PlainText);
+    status_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    simStatus_ = new QLabel;
+    frameCount_ = new QLabel;
+    stopAll_ = new QPushButton(tr("Stop all"));
+    stopAll_->setToolTip(
+        tr("Close the socket, stop simulation and disable all relays. Keep their configuration."));
+    bar->addWidget(status_, 1);
+    bar->addWidget(simStatus_);
+    bar->addSpacing(12);
+    bar->addWidget(frameCount_);
+    bar->addWidget(stopAll_);
+    tabs_ = new QTabWidget;
+    widget_helpers::PanelStyle::tabs(tabs_);
+    layout->addWidget(tabs_, 1);
+    tabs_->addTab(capturePage(), tr("Motion Capture"));
+    tabs_->addTab(bridgePage(), tr("Data Bridge"));
+    connect(stopAll_, &QPushButton::clicked, this, [this] {
+        service_->stopAll();
+        simHint_->clear();
+        refresh();
+    });
+    connect(&timer_, &QTimer::timeout, this, &mocap_manager::refresh);
+    connect(tabs_, &QTabWidget::currentChanged, this, &mocap_manager::refresh);
+    connect(service_, &MocapService::relaysChanged, this, [this] { targetsDirty_ = true; });
+    connect(mavlink_, &mavlink_manager::source_endpoints_changed, this, [this] { targetsDirty_ = true; });
+    connect(ports_, &connection_manager::port_renamed, this, [this](quint64, QString oldName, QString name) {
+        int index = output_->findText(oldName);
+        if (index >= 0)
+            output_->setItemText(index, name);
+    });
+    QSettings s;
+    s.beginGroup("mocap_manager");
+    captureSplit_->restoreState(s.value("captureSplitter").toByteArray());
+    bridgeSplit_->restoreState(s.value("bridgeSplitter").toByteArray());
+    timer_.setInterval(1000 / refreshRate_->value());
 }
 
 void mocap_manager::closeEvent(QCloseEvent *event)
 {
-    // true if the user clicked the 'X' button; false if KGroundControl called close() on exit
-    const bool user_initiated = event->spontaneous();
-
-    // Persist current settings/state
-    {
-        QSettings s;
-        s.beginGroup("mocap_manager");
-        s.setValue("geometry", saveGeometry());
-        s.setValue("window/maximized", isMaximized());
-        // s.setValue("window/visible", isVisible());
-        s.setValue("window/visible", user_initiated ? false : isVisible());
-        // Connection pane
-        const bool use_ipv6 = ui->btn_connection_ipv4->isChecked();
-        s.setValue("connection/use_ipv6", use_ipv6);
-        s.setValue("connection/multicast_address", ui->cmbx_multicast_address->currentText());
-        s.setValue("connection/host_address", ui->cmbx_host_address->currentText());
-        s.setValue("connection/local_address", ui->cmbx_local_address->currentText());
-        s.setValue("connection/local_port", ui->cmbx_local_port->currentText());
-        s.setValue("connection/rotation_index", ui->cmbx_connection_rotation->currentIndex());
-        s.setValue("connection/priority_index", ui->cmbx_connection_priority->currentIndex());
-        s.setValue("connection/was_open", mocap_thread_ && mocap_thread_->isRunning());
-        // Inspector
-        s.setValue("inspector/priority_index", ui->cmbx_refresh_priority->currentIndex());
-        s.setValue("inspector/refresh_rate_hz", ui->txt_refresh_rate->text());
-        // Fake mocap
-        s.setValue("fake/enabled", fake_settings_.enabled);
-        s.setValue("fake/period_s", fake_settings_.period_s);
-        s.setValue("fake/radius_m", fake_settings_.radius_m);
-        s.setValue("fake/frame_id", fake_settings_.frame_id);
-        // Relays list
-        s.setValue("relay/count", mocap_relay.size());
-        for (int i = 0; i < mocap_relay.size(); ++i) {
-            mocap_relay_settings rs; mocap_relay[i]->get_settings(&rs);
-            s.beginGroup(QString("relay/%1").arg(i));
-            s.setValue("frameid", rs.frameid);
-            s.setValue("Port_Name", rs.Port_Name);
-            s.setValue("msg_option", static_cast<int>(rs.msg_option));
-            s.setValue("sysid", rs.sysid);
-            s.setValue("compid", static_cast<int>(rs.compid));
-            s.setValue("update_rate_hz", rs.update_rate_hz);
-            s.setValue("priority", static_cast<int>(rs.priority));
-            s.endGroup();
-        }
-        s.endGroup();
-    }
-
-    // Hide the window instead of closing it
-    hide();
-    emit windowHidden();
-    event->accept();
-}
-
-void mocap_manager::showEvent(QShowEvent *event)
-{
-    // Check if mocap thread is running and update UI state accordingly
-    if (mocap_thread_ != nullptr && mocap_thread_->isRunning())
-    {
-        // Mocap is active
-        ui->groupBox_not_active->setEnabled(false);
-        ui->groupBox_active->setEnabled(true);
-        if (ui->groupBox_not_active->graphicsEffect()) ui->groupBox_not_active->graphicsEffect()->setEnabled(true);
-        if (ui->groupBox_active->graphicsEffect()) ui->groupBox_active->graphicsEffect()->setEnabled(true);
-        // dimming refresh
-        if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_not_active->graphicsEffect())) eff->setOpacity(0.4);
-        if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_active->graphicsEffect())) eff->setOpacity(1.0);
-    }
-    else
-    {
-        // Mocap is not active
-        ui->groupBox_not_active->setEnabled(true);
-        ui->groupBox_active->setEnabled(false);
-        if (ui->groupBox_not_active->graphicsEffect()) ui->groupBox_not_active->graphicsEffect()->setEnabled(true);
-        if (ui->groupBox_active->graphicsEffect()) ui->groupBox_active->graphicsEffect()->setEnabled(true);
-        // dimming refresh
-        if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_not_active->graphicsEffect())) eff->setOpacity(1.0);
-        if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_active->graphicsEffect())) eff->setOpacity(0.4);
-    }
-    // Persist visibility state on show
-    {
-        QSettings s; s.beginGroup("mocap_manager");
-        s.setValue("window/visible", true);
-        s.endGroup();
-    }
-    QWidget::showEvent(event);
-}
-
-void mocap_manager::remove_all(bool remove_settings)
-{
-    // stop fake first
-    if (fake_mocap_thread_)
-    {
-        if (!fake_mocap_thread_->isFinished())
-        {
-            fake_mocap_thread_->requestInterruption();
-            for (int ii = 0; ii < 300; ++ii)
-            {
-                if (!fake_mocap_thread_->isRunning() && fake_mocap_thread_->isFinished()) break;
-                if (ii == 299) fake_mocap_thread_->terminate();
-                QThread::msleep(10);
-            }
-        }
-        fake_mocap_thread_ = nullptr;
-    }
-    terminate_mocap_relay_thread();
-    terminate_visuals_thread();
-    terminate_mocap_processing_thread();
-}
-
-void mocap_manager::on_btn_open_data_socket_clicked()
-{
-    ui->stackedWidget_main_scroll_window->setCurrentIndex(1);
-    ui->cmbx_local_port->clear();
-    ui->cmbx_local_port->addItems(QStringList(\
-        {QString::number(PORT_DATA),\
-         QString::number(PORT_COMMAND)}));
-    ui->cmbx_local_port->setCurrentIndex(0);
-    on_btn_connection_local_update_clicked();
-    // ensure dimming reflects current enabled state
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_not_active->graphicsEffect())) eff->setOpacity(ui->groupBox_not_active->isEnabled()?1.0:0.4);
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_active->graphicsEffect())) eff->setOpacity(ui->groupBox_active->isEnabled()?1.0:0.4);
-}
-
-
-void mocap_manager::on_btn_connection_local_update_clicked()
-{
-    ui->cmbx_multicast_address->clear();
-    ui->cmbx_multicast_address->addItems(QStringList({MULTICAST_ADDRESS, "224.0.0.1"}));
-    ui->cmbx_host_address->clear();
-    ui->cmbx_local_address->clear();
-
-    if (ui->btn_connection_ipv4->isChecked() == 0)
-    {
-        ui->cmbx_multicast_address->setCurrentText(MULTICAST_ADDRESS);
-        const QHostAddress &localhost = QHostAddress(QHostAddress::LocalHost);
-        const QHostAddress &anyhost = QHostAddress(QHostAddress::Any);
-        ui->cmbx_host_address->addItem(localhost.toString());
-        ui->cmbx_local_address->addItem(anyhost.toString());
-        for (const QHostAddress &address: QNetworkInterface::allAddresses())
-        {
-            if (address.protocol() == QAbstractSocket::IPv4Protocol && address != localhost)
-            {
-                ui->cmbx_host_address->addItem(address.toString());
-            }
-            if (address.protocol() == QAbstractSocket::IPv4Protocol && address != anyhost)
-            {
-                ui->cmbx_local_address->addItem(address.toString());
-            }
-        }
-    }
-    else
-    {
-        ui->cmbx_multicast_address->clear();
-        ui->cmbx_multicast_address->addItems(QStringList({MULTICAST_ADDRESS_6, "0:0:0:0:0:FFFF:E000:0001"}));
-        ui->cmbx_multicast_address->setCurrentText(MULTICAST_ADDRESS_6);
-        const QHostAddress &localhost = QHostAddress(QHostAddress::LocalHostIPv6);
-        const QHostAddress &anyhost = QHostAddress(QHostAddress::AnyIPv6);
-        ui->cmbx_host_address->addItem(localhost.toString());
-        ui->cmbx_local_address->addItem(anyhost.toString());
-        for (const QHostAddress &address: QNetworkInterface::allAddresses())
-        {
-            if (address.protocol() == QAbstractSocket::IPv6Protocol && address != localhost)
-            {
-                ui->cmbx_host_address->addItem(address.toString());
-            }
-            if (address.protocol() == QAbstractSocket::IPv6Protocol && address != anyhost)
-            {
-                ui->cmbx_local_address->addItem(address.toString());
-            }
-        }
-    }
-
-    ui->cmbx_local_address->setCurrentIndex(0);
-}
-
-void mocap_manager::on_btn_connection_go_back_clicked()
-{
-    ui->stackedWidget_main_scroll_window->setCurrentIndex(0);
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_not_active->graphicsEffect())) eff->setOpacity(ui->groupBox_not_active->isEnabled()?1.0:0.4);
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_active->graphicsEffect())) eff->setOpacity(ui->groupBox_active->isEnabled()?1.0:0.4);
-}
-
-
-void mocap_manager::on_btn_connection_confirm_clicked()
-{
-    startConnectionFromUi(false);
-}
-
-bool mocap_manager::startConnectionFromUi(bool silent)
-{
-    generic_thread_settings thread_settings_;
-    widget_helpers::Priority::key2value(ui->cmbx_connection_priority->currentText(),thread_settings_.priority);
-
-    mocap_settings udp_settings_;
-    QString rotation_type = ui->cmbx_connection_rotation->currentText();
-    if (rotation_type.compare("NONE") == 0) udp_settings_.data_rotation =  NONE;
-    else if (rotation_type.compare("Y-UP to NED") == 0) udp_settings_.data_rotation =  YUP2NED;
-    else if (rotation_type.compare("Z-UP to NED") == 0) udp_settings_.data_rotation =  ZUP2NED;
-
-    udp_settings_.multicast_address = ui->cmbx_multicast_address->currentText();
-    udp_settings_.host_address = (ui->cmbx_host_address->currentText());
-
-    udp_settings_.local_address = (ui->cmbx_local_address->currentText());
-    udp_settings_.local_port = ui->cmbx_local_port->currentText().toUInt();
-
-    terminate_mocap_processing_thread();
-
-    mocap_thread_ = new mocap_thread(nullptr, &thread_settings_);
-    connect(mocap_thread_, &mocap_thread::update, mocap_data, &mocap_data_aggegator::update, Qt::DirectConnection);
-    if (!mocap_thread_->start(&udp_settings_))
-    {
-        if (!silent) {
-            (new QErrorMessage)->showMessage("Error: mocap processing thread is not responding\n");
-        }
-        delete mocap_thread_;
-        mocap_thread_ = NULL;
-        return false;
-    }
-    else
-    {
-        if (!silent) {
-            // build detailed text including interface info and simple data check
-            QString detail = udp_settings_.get_QString() + "\nProcessing on arrival";
-            // interface name for information
-            // figure out which interface the thread chose; replicate the
-            // same logic used by mocap_thread::start without poking private
-            // members.
-            QNetworkInterface iface;
-            mocap_optitrack tmp;
-            if (!udp_settings_.host_address.isEmpty()) {
-                tmp.get_network_interface(iface, udp_settings_.host_address);
-            }
-            if (iface.name().isEmpty()) {
-                tmp.guess_optitrack_network_interface(iface);
-            }
-            if (!iface.name().isEmpty())
-                detail += QString("\nInterface used: %1").arg(iface.name());
-
-            // give the socket a moment to collect data and then look at backlog
-            int pending=0, frames=0;
-            mocap_thread_->get_backlog(pending, frames);
-            // QThread::msleep(500);
-            // mocap_thread_->get_backlog(pending, frames);
-
-            // build an optional warning string that will be shown prominently
-            QString warningText;
-            if (!mocap_thread_->hasReceivedData()) {
-                warningText = "<b>WARNING:</b><br>";
-                // clearly explain the situation before giving the fix command
-                warningText += "No mocap packets have been received yet. ";
-                warningText += "If you have not yet started streaming data, this is expected. ";
-                warningText += "If you did and all settings are correct (check details), ";
-                warningText += "then this usually means the UDP port is blocked by a local firewall.";
-#if defined(Q_OS_WIN)
-                warningText += "<br>Make sure port " + QString::number(udp_settings_.local_port)
-                               + " is allowed in your firewall.";
-                warningText += "<br>(use Windows Defender &gt; Advanced &gt; Inbound Rules.)";
-#else
-                warningText += "<br>Allow the port with the following command:";
-                warningText += "<br><a href=\"copy\" style=\"font-family:monospace;\">sudo ufw allow proto udp to any port "
-                               + QString::number(udp_settings_.local_port)
-                               + "</a>";
-#endif
-            }
-
-            QMessageBox msgBox;
-            msgBox.setTextFormat(Qt::RichText);
-            msgBox.setText("Successfully Started MOCAP UDP Communication!");
-            if (!warningText.isEmpty()) {
-                msgBox.setInformativeText(warningText);
-                msgBox.setIcon(QMessageBox::Warning);
-#ifndef Q_OS_WIN
-                // make all labels in the informative area support links and copy when activated
-                for (QLabel *lbl : msgBox.findChildren<QLabel*>()) {
-                    lbl->setTextInteractionFlags(Qt::TextBrowserInteraction);
-                    lbl->setOpenExternalLinks(false);
-                    QObject::connect(lbl, &QLabel::linkActivated, [=](const QString &link){
-                        if (link == "copy") {
-                            QClipboard *clip = QApplication::clipboard();
-                            clip->setText(QString("sudo ufw allow proto udp to any port %1").arg(udp_settings_.local_port));
-                        }
-                    });
-                }
-#endif
-            }
-            msgBox.setDetailedText(detail);
-            // make dialog a bit wider so inline clipboard icon doesn't wrap
-            msgBox.setMinimumSize(600, msgBox.minimumSizeHint().height());
-            msgBox.resize(600, msgBox.sizeHint().height());
-
-            // if we haven't seen any data yet, update dialog when first frame arrives
-            if (!mocap_thread_->hasReceivedData()) {
-                QMetaObject::Connection conn;
-                conn = QObject::connect(mocap_thread_, &mocap_thread::update,
-                    &msgBox, [&](QVector<optitrack_message_t>, mocap_rotation) mutable {
-                        // got first packet, flip to success state
-                        msgBox.setIcon(QMessageBox::Information);
-                        msgBox.setText("Successfully received frames from mocap.");
-                        msgBox.setInformativeText("");
-                    }, static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::SingleShotConnection));
-                // ensure we disconnect when the dialog goes away
-                QObject::connect(&msgBox, &QDialog::finished, &msgBox, [conn](int){
-                    QObject::disconnect(conn);
-                });
-            }
-
-            // always include an Ok button so user can dismiss explicitly
-            msgBox.setStandardButtons(QMessageBox::Ok);
-
-            msgBox.exec();
-        }
-    ui->groupBox_not_active->setEnabled(false);
-    ui->groupBox_active->setEnabled(true);
-    if (ui->groupBox_not_active->graphicsEffect()) ui->groupBox_not_active->graphicsEffect()->setEnabled(true);
-    if (ui->groupBox_active->graphicsEffect()) ui->groupBox_active->graphicsEffect()->setEnabled(true);
-    // dimming refresh
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_not_active->graphicsEffect())) eff->setOpacity(0.4);
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_active->graphicsEffect())) eff->setOpacity(1.0);
-    }
-    ui->stackedWidget_main_scroll_window->setCurrentIndex(0);
-
-    // Persist connection/inspector settings snapshot
-    QSettings s; s.beginGroup("mocap_manager");
-    s.setValue("connection/use_ipv6", ui->btn_connection_ipv4->isChecked());
-    s.setValue("connection/multicast_address", ui->cmbx_multicast_address->currentText());
-    s.setValue("connection/host_address", ui->cmbx_host_address->currentText());
-    s.setValue("connection/local_address", ui->cmbx_local_address->currentText());
-    s.setValue("connection/local_port", ui->cmbx_local_port->currentText());
-    s.setValue("connection/rotation_index", ui->cmbx_connection_rotation->currentIndex());
-    s.setValue("connection/priority_index", ui->cmbx_connection_priority->currentIndex());
-    s.setValue("connection/was_open", mocap_thread_ && mocap_thread_->isRunning());
-    s.endGroup();
-
-    return mocap_thread_ && mocap_thread_->isRunning();
-}
-
-
-void mocap_manager::on_btn_connection_ipv6_toggled(bool checked)
-{
-    if (!checked)
-    {
-        ui->cmbx_host_address->setValidator(new QRegularExpressionValidator(regexp_IPv6,this));
-        ui->cmbx_local_address->setValidator(new QRegularExpressionValidator(regexp_IPv6,this));
-        ui->cmbx_multicast_address->setValidator(new QRegularExpressionValidator(regexp_IPv6,this));
-    }
-    else
-    {
-        ui->cmbx_host_address->setValidator(new QRegularExpressionValidator(regexp_IPv4,this));
-        ui->cmbx_local_address->setValidator(new QRegularExpressionValidator(regexp_IPv4,this));
-        ui->cmbx_multicast_address->setValidator(new QRegularExpressionValidator(regexp_IPv4,this));
-    }
-    on_btn_connection_local_update_clicked();
-}
-
-void mocap_manager::terminate_visuals_thread(void)
-{
-    if (mocap_data_inspector_thread_ != NULL)
-    {
-        if (!mocap_data_inspector_thread_->isFinished())
-        {
-            mocap_data_inspector_thread_->requestInterruption();
-            for (int ii = 0; ii < 300; ii++)
-            {
-                if (!mocap_data_inspector_thread_->isRunning() && mocap_data_inspector_thread_->isFinished())
-                {
-                    break;
-                }
-                else if (ii == 299)
-                {
-                    (new QErrorMessage)->showMessage("Error: failed to gracefully stop the mocap data inspector thread, manually terminating...\n");
-                    mocap_data_inspector_thread_->terminate();
-                }
-
-                QThread::sleep(std::chrono::nanoseconds{static_cast<uint64_t>(1.0E9/static_cast<double>(100))});
-            }
-        }
-        delete mocap_data_inspector_thread_;
-        mocap_data_inspector_thread_ = nullptr;
-    }
-}
-void mocap_manager::terminate_mocap_processing_thread(void)
-{
-    if (mocap_thread_ != NULL)
-    {
-        mocap_thread_->requestInterruption();
-        mocap_thread_->quit();
-        mocap_thread_->wait();
-        delete mocap_thread_;
-        mocap_thread_ = nullptr;
-    }
-}
-
-void mocap_manager::on_btn_terminate_all_clicked()
-{
-    terminate_mocap_relay_thread();
-    terminate_visuals_thread();
-    terminate_mocap_processing_thread();
-
-    ui->groupBox_not_active->setEnabled(true);
-    ui->groupBox_active->setEnabled(false);
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_not_active->graphicsEffect())) eff->setOpacity(1.0);
-    if (auto eff = qobject_cast<QGraphicsOpacityEffect*>(ui->groupBox_active->graphicsEffect())) eff->setOpacity(0.4);
-
-    // Persist that connection is closed
-    QSettings s; s.beginGroup("mocap_manager");
-    s.setValue("connection/was_open", false);
-    s.endGroup();
-}
-
-
-void mocap_manager::on_btn_mocap_data_inspector_clicked()
-{
-    //first, let's start the inspector thread:
-    generic_thread_settings thread_settings_;
-    thread_settings_.priority = QThread::NormalPriority;
-    thread_settings_.update_rate_hz = 30;
-    ui->cmbx_refresh_priority->setCurrentIndex(6);
-    ui->txt_refresh_rate->setText("30");
-    ui->btn_refresh_clear->click(); //reset display
-
-    terminate_visuals_thread();
-
-    mocap_data_inspector_thread_ = new mocap_data_inspector_thread(this, &thread_settings_);
-    QThread::msleep(100); // Reduced from 500ms to 100ms
-    if (!mocap_data_inspector_thread_->isRunning())
-    {
-        (new QErrorMessage)->showMessage("Error: MOCAP data inspector thread is not responding\n");
-        mocap_data_inspector_thread_->terminate();
-        delete mocap_data_inspector_thread_;
-        mocap_data_inspector_thread_ = nullptr;
-        return;
-    }
-
-    update_visuals_mocap_frame_ids(mocap_data->get_ids()); //get most recent ids
-
-    //connect data aggregator updates:
-    connect(mocap_data, &mocap_data_aggegator::frame_ids_updated, this, &mocap_manager::update_visuals_mocap_frame_ids, Qt::QueuedConnection);
-    connect(mocap_data, &mocap_data_aggegator::frames_updated, mocap_data_inspector_thread_, &mocap_data_inspector_thread::new_data_available, Qt::DirectConnection);
-
-    //linking all updates from the inspector thread to this UI:
-    connect(mocap_data_inspector_thread_, &mocap_data_inspector_thread::time_to_update, this, &mocap_manager::update_visuals_mocap_data, Qt::QueuedConnection);
-    connect(this, &mocap_manager::update_visuals_settings, mocap_data_inspector_thread_, &mocap_data_inspector_thread::update_settings, Qt::DirectConnection);
-    connect(this, &mocap_manager::reset_visuals, mocap_data_inspector_thread_, &mocap_data_inspector_thread::reset, Qt::DirectConnection);
-
-    ui->stackedWidget_main_scroll_window->setCurrentIndex(2);
-    setWindowTitle("Motion Capture Manager — Data Inspector");
-}
-
-void mocap_manager::on_btn_fake_mocap_clicked()
-{
-    auto *dlg = new FakeMocapDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose, true);
-    dlg->setModal(false);
-    dlg->setWindowModality(Qt::NonModal);
-    dlg->setSettings(fake_settings_);
-    connect(dlg, &FakeMocapDialog::settingsChanged, this, [this](const fake_mocap_settings& s){
-        fake_settings_ = s;
-        if (fake_mocap_thread_) fake_mocap_thread_->update_settings(fake_settings_);
-        QSettings st; st.beginGroup("mocap_manager");
-        st.setValue("fake/enabled", fake_settings_.enabled);
-        st.setValue("fake/period_s", fake_settings_.period_s);
-        st.setValue("fake/radius_m", fake_settings_.radius_m);
-        st.setValue("fake/frame_id", fake_settings_.frame_id);
-        st.endGroup();
-    });
-    dlg->show();
-}
-
-
-void mocap_manager::on_btn_connection_go_back_2_clicked()
-{
-    terminate_visuals_thread();
-    on_btn_connection_go_back_clicked();
-    setWindowTitle("Motion Capture Manager");
-}
-
-
-void mocap_manager::on_btn_refresh_update_settings_clicked()
-{
-    generic_thread_settings thread_settings_;
-
-    // mutex->lock();
-    thread_settings_.update_rate_hz = ui->txt_refresh_rate->text().toUInt();
-    widget_helpers::Priority::key2value(ui->cmbx_refresh_priority->currentText(), thread_settings_.priority);
-    // mutex->unlock();
-
-    emit update_visuals_settings(&thread_settings_);
-    // Keep periodic queue/age updater in sync with inspector rate
-    updateQueueTimerFromUi();
-
-    // Persist inspector settings
-    QSettings s; s.beginGroup("mocap_manager");
-    s.setValue("inspector/priority_index", ui->cmbx_refresh_priority->currentIndex());
-    s.setValue("inspector/refresh_rate_hz", ui->txt_refresh_rate->text());
-    s.endGroup();
-}
-
-void mocap_manager::update_visuals_mocap_frame_ids(QVector<int> frame_ids)
-{
-    QStringList values;
-    for (auto id : frame_ids) values.append(QString::number(id));
-    source_selection::sync(ui->cmbx_frameid, values);
-}
-
-void mocap_manager::update_visuals_mocap_data(void)
-{
-    mocap_data_t buff;
-    int ID = ui->cmbx_frameid->currentText().toInt();
-    QVector<int> ids = mocap_data->get_ids();
-    if (ids.contains(ID) && mocap_data->get_frame(ID, buff))
-    {
-        if (auto t = findChild<QLineEdit*>("fld_time")) t->setVisible(false);
-        if (auto f = findChild<QLineEdit*>("fld_freq")) f->setVisible(false);
-        // Drive valid indicator LED
-        if (auto led = findChild<QLabel*>("led_valid")) {
-            if (buff.trackingValid) {
-                led->setStyleSheet("background-color: #2ecc71; border-radius: 10px; border: 1px solid #666;");
-                led->setToolTip("Tracking Valid");
-            } else {
-                led->setStyleSheet("background-color: #e74c3c; border-radius: 10px; border: 1px solid #666;");
-                led->setToolTip("Tracking Invalid");
-            }
-        }
-        update_mocap_tree();
-    }
-}
-
-void mocap_manager::on_btn_refresh_clear_clicked()
-{
-    // Guard against updates firing mid-reset
-    mocapTreeResetting_ = true;
-    auto setIf = [this](const char* name, const QString& val){ if (auto w = findChild<QLineEdit*>(name)) w->setText(val); };
-    setIf("fld_time", "0");
-    setIf("fld_freq", "0.00");
-    setIf("fld_x", "0.000000");
-    setIf("fld_y", "0.000000");
-    setIf("fld_z", "0.000000");
-    setIf("fld_qx", "0.000000");
-    setIf("fld_qy", "0.000000");
-    setIf("fld_qz", "0.000000");
-    setIf("fld_qw", "0.000000");
-    setIf("fld_roll", "0.00");
-    setIf("fld_pitch", "0.00");
-    setIf("fld_yaw", "0.00");
-    // Reset valid LED to red
-    if (auto led = findChild<QLabel*>("led_valid")) {
-        led->setStyleSheet("background-color: #e74c3c; border-radius: 10px; border: 1px solid #666;");
-        led->setToolTip("Tracking Invalid");
-    }
-
-    QVector<int> IDs = mocap_data->get_ids();
-    update_visuals_mocap_frame_ids(IDs);
-    emit reset_visuals();
-    if (mocapTree_) {
-        // Safely clear maps and rebuild
-        mocapItemMap_.clear();
-        mocapCheckMap_.clear();
-        mocapTree_->clear();
-        // Force a refresh once to recreate items for current frame
-        update_mocap_tree();
-    }
-    mocapTreeResetting_ = false;
-}
-
-void mocap_manager::update_mocap_tree()
-{
-    if (!mocapTree_ || mocapTreeResetting_) return;
-    mocap_data_t buff;
-    const QString frameId = ui->cmbx_frameid->currentText();
-    const int ID = frameId.toInt();
-    if (!mocap_data->get_frame(ID, buff)) return;
-
-    mocapTree_->setUpdatesEnabled(false);
-
-    // If frame ID changed, clear caches but keep tree
-    if (mocapCurrentFrameId_ != frameId) {
-        mocapCurrentFrameId_ = frameId;
-        mocapItemMap_.clear();
-        mocapCheckMap_.clear();
-        mocapTree_->clear();
-    }
-
-    auto ensureGroup = [this](const QString& key, const QString& title) -> QTreeWidgetItem* {
-        QTreeWidgetItem* item = mocapItemMap_.value(key, nullptr);
-        if (!item) {
-            QTreeWidgetItem* parentItem = nullptr;
-            const int slashIdx = key.lastIndexOf('/');
-            if (slashIdx > 0) {
-                const QString parentKey = key.left(slashIdx);
-                parentItem = mocapItemMap_.value(parentKey, nullptr);
-            }
-            if (parentItem) item = new QTreeWidgetItem(parentItem);
-            else            item = new QTreeWidgetItem(mocapTree_);
-            item->setText(0, title);
-            mocapItemMap_[key] = item;
-            mocapTree_->expandItem(item);
-        }
-        return item;
-    };
-
-    auto ensureLeaf = [this, &frameId](QTreeWidgetItem* parent, const QString& name, const QString& path) -> QTreeWidgetItem* {
-        const QString key = path;
-        QTreeWidgetItem* item = mocapItemMap_.value(key, nullptr);
-        if (!item) {
-            item = new QTreeWidgetItem(parent);
-            item->setText(0, name);
-            mocapItemMap_[key] = item;
-            // Create or reuse checkbox for plottable signals.
-            // Allow for non-common paths, plus specific common metrics we want plottable.
-            if (!path.startsWith("common/") || path.startsWith("common/queue/") || path == QStringLiteral("common/frame_age_ms")) {
-                QCheckBox* cb = mocapCheckMap_.value(key, nullptr);
-                if (!cb) {
-                    cb = plot_signal_ui_helpers::createPlotCheckBox(mocapTree_, QString(), QString());
-                    mocapCheckMap_[key] = cb;
-                }
-                const QString plotId = QString("mocap/%1/%2").arg(frameId).arg(path);
-                const QString plotLabel = QString("Mocap | %1 %2").arg(frameId).arg(name);
-                plot_signal_ui_helpers::bindPlotCheckBox(cb, plotId, plotLabel);
-                mocapTree_->setItemWidget(item, 2, cb);
-            }
-        }
-        return item;
-    };
-
-    // Ensure groups
-    QTreeWidgetItem* gCommon= ensureGroup("group/common", "Common");
-    QTreeWidgetItem* gQueue = ensureGroup("group/common/queue", "Queue Depth");
-    QTreeWidgetItem* gBasic = ensureGroup("group/frame", QString("Frame ID: %1").arg(ID));
-    QTreeWidgetItem* gPos   = ensureGroup("group/frame/pos",   "Position (m)");
-    QTreeWidgetItem* gQuat  = ensureGroup("group/frame/quat",  "Quaternion");
-    QTreeWidgetItem* gEul   = ensureGroup("group/frame/eul",   "Euler Angles (rad)");
-
-    // Ensure leaves
-    auto setValue = [](QTreeWidgetItem* it, const QString& val){ if (it) it->setText(1, val); };
-
-    // Queue depth (bytes/frames ready)
-    // Queue depth: separate plottable metrics
-    int pendingBytes = 0;
-    int readyFrames = 0;
-    if (mocap_thread_) {
-        mocap_thread_->get_backlog(pendingBytes, readyFrames);
-    }
-    setValue(ensureLeaf(gQueue, "Bytes",  "common/queue/bytes"),  QString::number(pendingBytes));
-    setValue(ensureLeaf(gQueue, "Frames", "common/queue/frames"), QString::number(readyFrames));
-
-    // Do not append queue metrics here; periodic updater handles plotting
-
-    // Frame age (ms): time since frame timestamp
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    const qint64 ageMs = (buff.time_ms > 0) ? (nowMs - static_cast<qint64>(buff.time_ms)) : 0;
-    setValue(ensureLeaf(gCommon, "Frame Age (ms)", "common/frame_age_ms"), QString::number(ageMs));
-
-    setValue(ensureLeaf(gBasic, "Time (ms)",        "time_ms"),        QString::number(buff.time_ms));
-    setValue(ensureLeaf(gBasic, "Frequency (Hz)",   "freq_hz"),        QString::number(buff.freq_hz, 'f', 2));
-    setValue(ensureLeaf(gBasic, "Tracking Valid",   "trackingValid"),  buff.trackingValid?"YES":"NO");
-
-    setValue(ensureLeaf(gPos,   "x",                "pos/x"),          QString::number(buff.x, 'f', 6));
-    setValue(ensureLeaf(gPos,   "y",                "pos/y"),          QString::number(buff.y, 'f', 6));
-    setValue(ensureLeaf(gPos,   "z",                "pos/z"),          QString::number(buff.z, 'f', 6));
-
-    setValue(ensureLeaf(gQuat,  "qx",               "quat/qx"),        QString::number(buff.qx, 'f', 6));
-    setValue(ensureLeaf(gQuat,  "qy",               "quat/qy"),        QString::number(buff.qy, 'f', 6));
-    setValue(ensureLeaf(gQuat,  "qz",               "quat/qz"),        QString::number(buff.qz, 'f', 6));
-    setValue(ensureLeaf(gQuat,  "qw",               "quat/qw"),        QString::number(buff.qw, 'f', 6));
-
-    setValue(ensureLeaf(gEul,   "roll",             "euler/roll"),     QString::number(buff.roll, 'f', 6));
-    setValue(ensureLeaf(gEul,   "pitch",            "euler/pitch"),    QString::number(buff.pitch, 'f', 6));
-    setValue(ensureLeaf(gEul,   "yaw",              "euler/yaw"),      QString::number(buff.yaw, 'f', 6));
-
-    // Do not append frame age here; only when new frames arrive
-
-    mocapTree_->setUpdatesEnabled(true);
-
-    // No per-frame appends here: handled by onFramesUpdatedBackground()
-}
-
-void mocap_manager::onRegistrySignalsChanged() {
-    if (!mocapTree_) return;
-    plot_signal_ui_helpers::syncPlotCheckBoxes(mocapTree_);
-}
-
-void mocap_manager::onFramesUpdatedBackground(QVector<mocap_data_t> frames)
-{
-    // Append samples for tagged mocap signals independent of UI visibility.
-    for (const auto& buff : frames) {
-        const QString base = QString("mocap/%1/").arg(buff.id);
-        const auto taggedIds = PlotSignalRegistry::instance().taggedIdsByPrefix(base);
-        if (taggedIds.isEmpty()) continue;
-        const qint64 t_ns = static_cast<qint64>(buff.time_ms) * 1000000LL;
-        for (const auto& id : taggedIds) {
-            double value = 0.0;
-            const QString path = id.mid(base.size());
-            if      (path == "time_ms")       value = static_cast<double>(buff.time_ms);
-            else if (path == "freq_hz")       value = buff.freq_hz;
-            else if (path == "trackingValid") value = buff.trackingValid ? 1.0 : 0.0;
-            else if (path == "pos/x")         value = buff.x;
-            else if (path == "pos/y")         value = buff.y;
-            else if (path == "pos/z")         value = buff.z;
-            else if (path == "quat/qx")       value = buff.qx;
-            else if (path == "quat/qy")       value = buff.qy;
-            else if (path == "quat/qz")       value = buff.qz;
-            else if (path == "quat/qw")       value = buff.qw;
-            else if (path == "euler/roll")    value = buff.roll; // radians
-            else if (path == "euler/pitch")   value = buff.pitch;
-            else if (path == "euler/yaw")     value = buff.yaw;
-            // Skip queue metrics and frame_age here; handled by periodic updater
-            else continue;
-            PlotSignalRegistry::instance().appendSample(id, t_ns, value);
-        }
-    }
-}
-
-void mocap_manager::handleQueueMetricsTick()
-{
-    // Periodically update queue metrics (bytes/frames) and frame age for any tagged signals
-    const auto taggedIds = PlotSignalRegistry::instance().taggedIdsByPrefix("mocap/");
-    if (taggedIds.isEmpty()) return;
-
-    int backlogBytes = 0;
-    int backlogFrames = 0;
-    if (mocap_thread_) {
-        mocap_thread_->get_backlog(backlogBytes, backlogFrames);
-    }
-    const qint64 now_ms = QDateTime::currentMSecsSinceEpoch();
-    const qint64 now_ns = now_ms * 1000000LL;
-
-    // For frame age, we need the latest data timestamp per id if available
-    // We'll read UI-selected ID and also iterate all mocap ids to cover tagged signals
-    QVector<int> ids = mocap_data ? mocap_data->get_ids() : QVector<int>();
-    QHash<int, mocap_data_t> latestById;
-    for (int id : ids) {
-        mocap_data_t f; if (mocap_data->get_frame(id, f)) latestById.insert(id, f);
-    }
-
-    for (const auto& idPath : taggedIds) {
-        // Expect ids like mocap/<id>/common/queue/(bytes|frames) or common/frame_age_ms
-        const int firstSlash = idPath.indexOf('/', 6);
-        if (firstSlash <= 0) continue;
-        bool okId = false; int id = idPath.mid(6, firstSlash-6).toInt(&okId);
-        if (!okId) continue;
-        const QString path = idPath.mid(firstSlash+1);
-        if (path == "common/queue/bytes") {
-            PlotSignalRegistry::instance().appendSample(idPath, now_ns, static_cast<double>(backlogBytes));
-        } else if (path == "common/queue/frames") {
-            PlotSignalRegistry::instance().appendSample(idPath, now_ns, static_cast<double>(backlogFrames));
-        } else if (path == "common/frame_age_ms") {
-            const qint64 t_ms = latestById.contains(id) ? static_cast<qint64>(latestById[id].time_ms) : 0;
-            const qint64 age_ms = (t_ms > 0) ? (now_ms - t_ms) : 0;
-            PlotSignalRegistry::instance().appendSample(idPath, now_ns, static_cast<double>(age_ms));
-        }
-    }
-}
-
-void mocap_manager::updateQueueTimerFromUi()
-{
-    // Sync timer with the inspector refresh rate (default 30 Hz)
-    int hz = 30;
-    if (auto rateEdit = findChild<QLineEdit*>("txt_refresh_rate")) {
-        bool ok = false;
-        int v = rateEdit->text().toInt(&ok);
-        if (ok && v > 0) hz = v;
-    }
-    const int intervalMs = qMax(1, static_cast<int>(1000.0 / static_cast<double>(hz)));
-    mocapQueueTimer_->setInterval(intervalMs);
-    if (!mocapQueueTimer_->isActive()) mocapQueueTimer_->start();
-}
-
-
-void mocap_manager::repopulate_relay_table()
-{
-    // Clear the table first
-    while (ui->tableWidget_mocap_relay->rowCount() > 0) {
-        ui->tableWidget_mocap_relay->removeRow(0);
-    }
-
-    // Repopulate with existing relays
-    for (int i = 0; i < mocap_relay.size(); ++i) {
-        mocap_relay_settings settings;
-        mocap_relay[i]->get_settings(&settings);
-
-        int row_index = ui->tableWidget_mocap_relay->rowCount();
-        ui->tableWidget_mocap_relay->insertRow(row_index);
-
-        // Frame ID
-        QTableWidgetItem *frameItem = new QTableWidgetItem(QString::number(settings.frameid));
-        frameItem->setFlags(frameItem->flags() ^ Qt::ItemIsEditable);
-        ui->tableWidget_mocap_relay->setItem(row_index, 0, frameItem);
-
-        // System ID
-        QTableWidgetItem *sysItem = new QTableWidgetItem(QString::number(settings.sysid));
-        sysItem->setFlags(sysItem->flags() ^ Qt::ItemIsEditable);
-        ui->tableWidget_mocap_relay->setItem(row_index, 1, sysItem);
-
-        // Component ID
-        QTableWidgetItem *compItem = new QTableWidgetItem(mavlink_enums::component_label(settings.compid));
-        compItem->setFlags(compItem->flags() ^ Qt::ItemIsEditable);
-        ui->tableWidget_mocap_relay->setItem(row_index, 2, compItem);
-
-        // Message Type
-        QTableWidgetItem *msgItem = new QTableWidgetItem(enum_helpers::value2key(settings.msg_option));
-        msgItem->setFlags(msgItem->flags() ^ Qt::ItemIsEditable);
-        ui->tableWidget_mocap_relay->setItem(row_index, 3, msgItem);
-
-        // Port Name
-        QTableWidgetItem *portItem = new QTableWidgetItem(settings.Port_Name);
-        portItem->setFlags(portItem->flags() ^ Qt::ItemIsEditable);
-        ui->tableWidget_mocap_relay->setItem(row_index, 4, portItem);
-
-        auto *rate = new QTableWidgetItem(settings.update_rate_hz
-            ? QString::number(settings.update_rate_hz) + " Hz" : "On arrival");
-        rate->setFlags(rate->flags() & ~Qt::ItemIsEditable);
-        ui->tableWidget_mocap_relay->setItem(row_index, 5, rate);
-
-        // Priority
-        QTableWidgetItem *priorityItem = new QTableWidgetItem(widget_helpers::Priority::value2key(static_cast<QThread::Priority>(settings.priority)));
-        priorityItem->setFlags(priorityItem->flags() ^ Qt::ItemIsEditable);
-        ui->tableWidget_mocap_relay->setItem(row_index, 6, priorityItem);
-    }
-
-    // Update delete button visibility
-    if (ui->tableWidget_mocap_relay->rowCount() > 0) {
-        ui->btn_relay_delete->setVisible(true);
-    } else {
-        ui->btn_relay_delete->setVisible(false);
-    }
-
-    ui->tableWidget_mocap_relay->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-}
-
-void mocap_manager::on_btn_configure_data_bridge_clicked()
-{
-    ui->stackedWidget_main_scroll_window->setCurrentIndex(3);
-    refresh_relay();
-    repopulate_relay_table();
-}
-
-
-void mocap_manager::on_btn_relay_go_back_clicked()
-{
-    on_btn_connection_go_back_clicked();
-}
-
-void mocap_manager::update_relay_controls()
-{
-    ui->btn_relay_add->setVisible(ui->cmbx_relay_sysid->currentIndex() >= 0 &&
-        ui->cmbx_relay_compid->currentIndex() >= 0 && ui->cmbx_relay_frameid->currentIndex() >= 0 &&
-        ui->cmbx_relay_port_name->currentIndex() >= 0);
-    ui->btn_relay_delete->setVisible(!mocap_relay.isEmpty());
-}
-
-void mocap_manager::update_relay_mocap_frame_ids(QVector<int> frame_ids)
-{
-    QStringList values;
-    for (auto id : frame_ids) values.append(QString::number(id));
-    source_selection::sync(ui->cmbx_relay_frameid, values);
-    update_relay_controls();
-}
-
-void mocap_manager::rename_port(const QString &oldName, const QString &newName)
-{
-    for (auto *relay : mocap_relay) {
-        mocap_relay_settings settings;
-        relay->get_settings(&settings);
-        if (settings.Port_Name == oldName) {
-            settings.Port_Name = newName;
-            relay->update_settings(&settings);
-        }
-    }
-    repopulate_relay_table();
-}
-
-void mocap_manager::update_relay_port_list(QVector<QString> new_port_list)
-{
-    const auto system = ui->cmbx_relay_sysid->currentText().toInt();
-    const auto target = system ? emit preferred_target(system, -1) : source_selection::Target{};
-    source_selection::sync_target(ui->cmbx_relay_port_name, new_port_list, target.port, system != 0);
-    // Handle the last port exactly like any other removal, including thread cleanup.
-    for (int i = mocap_relay.size() - 1; i >= 0; --i) {
-        mocap_relay_settings settings;
-        mocap_relay[i]->get_settings(&settings);
-        if (new_port_list.contains(settings.Port_Name)) {
-            Generic_Port *port = nullptr;
-            if (emit get_port_pointer(settings.Port_Name, &port))
-                connect(mocap_relay[i], &mocap_relay_thread::write_to_port, port, &Generic_Port::write_to_port,
-                        static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::UniqueConnection));
-            continue;
-        }
-        auto *relay = mocap_relay.takeAt(i);
-        relay->requestInterruption();
-        relay->wait();
-        delete relay;
-        ui->tableWidget_mocap_relay->removeRow(i);
-    }
-    update_relay_controls();
     QSettings s;
     s.beginGroup("mocap_manager");
-    s.remove("relay");
-    s.setValue("relay/count", mocap_relay.size());
-    for (int i = 0; i < mocap_relay.size(); ++i) {
-        mocap_relay_settings rs; mocap_relay[i]->get_settings(&rs);
-        s.beginGroup(QString("relay/%1").arg(i));
-        s.setValue("frameid", rs.frameid);
-        s.setValue("Port_Name", rs.Port_Name);
-        s.setValue("msg_option", static_cast<int>(rs.msg_option));
-        s.setValue("sysid", rs.sysid);
-        s.setValue("compid", static_cast<int>(rs.compid));
-        s.setValue("update_rate_hz", rs.update_rate_hz);
-        s.setValue("priority", static_cast<int>(rs.priority));
-        s.endGroup();
+    s.setValue("captureSplitter", captureSplit_->saveState());
+    s.setValue("bridgeSplitter", bridgeSplit_->saveState());
+    event->accept();
+}
+void mocap_manager::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    targetsDirty_ = true;
+    refresh();
+    timer_.start();
+}
+void mocap_manager::hideEvent(QHideEvent *event)
+{
+    timer_.stop();
+    QWidget::hideEvent(event);
+}
+
+QWidget *mocap_manager::capturePage()
+{
+    captureSplit_ = new QSplitter;
+    captureSplit_->setChildrenCollapsible(false);
+    auto *sources = new QTabWidget(captureSplit_);
+    widget_helpers::PanelStyle::tabs(sources);
+    sources->addTab(scrollPage(connectionPage()), tr("Connection"));
+    sources->addTab(scrollPage(simulationPage()), tr("Simulation"));
+    if (service_->simulation().enabled && !service_->listening())
+        sources->setCurrentIndex(1);
+    auto *browser = new QWidget(captureSplit_);
+    auto *layout = new QVBoxLayout(browser);
+    layout->setContentsMargins(0, 0, 0, 0);
+    frameSearch_ = new QLineEdit;
+    frameSearch_->setPlaceholderText(tr("Search frames"));
+    frameSearch_->setClearButtonEnabled(true);
+    layout->addWidget(frameSearch_);
+    frames_ = new QListWidget;
+    frames_->setObjectName("frames");
+    widget_helpers::PanelStyle::list(frames_, widget_helpers::PanelStyle::List::Data);
+    frames_->setItemDelegate(new FrameRow(frames_));
+    layout->addWidget(frames_, 1);
+    auto *details = new QWidget(captureSplit_);
+    auto *right = new QVBoxLayout(details);
+    right->setContentsMargins(0, 0, 0, 0);
+    frameTitle_ = new QLabel;
+    frameTitle_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    frameTitle_->setMargin(4);
+    frameTitle_->setWordWrap(true);
+    right->addWidget(frameTitle_);
+    frameTabs_ = new QTabWidget;
+    widget_helpers::PanelStyle::tabs(frameTabs_);
+    right->addWidget(frameTabs_, 1);
+    right->setAlignment(Qt::AlignTop);
+    measurements_ = tree();
+    diagnostics_ = tree();
+    // Reserve space for the longest field, a full epoch timestamp and Plot.
+    const auto metrics = diagnostics_->fontMetrics();
+    diagnostics_->setMinimumWidth(metrics.horizontalAdvance(tr("Timestamp (ms)")) +
+                                  metrics.horizontalAdvance("0000000000000") +
+                                  metrics.horizontalAdvance(tr("Plot")) + 2 * diagnostics_->indentation() +
+                                  diagnostics_->verticalScrollBar()->sizeHint().width() + 40);
+    frameTabs_->addTab(measurements_, tr("Measurements"));
+    frameTabs_->addTab(diagnostics_, tr("Diagnostics"));
+    connect(frameTabs_, &QTabWidget::currentChanged, this, &mocap_manager::refreshMeasurements);
+    connect(frames_, &QListWidget::currentItemChanged, this, &mocap_manager::refreshMeasurements);
+    connect(frameSearch_, &QLineEdit::textChanged, this, &mocap_manager::refreshFrames);
+    connect(&PlotSignalRegistry::instance(), &PlotSignalRegistry::signalsChanged, this,
+            [this] { plot_signal_ui_helpers::syncPlotCheckBoxes(frameTabs_); });
+    captureSplit_->setSizes({325, 345, 465});
+    return captureSplit_;
+}
+
+QWidget *mocap_manager::connectionPage()
+{
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setSpacing(10);
+    networkForm_ = new QWidget;
+    auto *fields = new SettingsForm;
+    fields->setContentsMargins(0, 0, 0, 0);
+    networkForm_->setLayout(fields);
+    layout->addWidget(networkForm_);
+    const auto &saved = service_->network();
+    family_ = combo({"IPv4", "IPv6"});
+    family_->setCurrentIndex(saved.use_ipv6);
+    group_ = combo();
+    host_ = combo();
+    local_ = combo();
+    for (auto *box : {group_, host_, local_})
+        box->setEditable(true);
+    refreshAddresses();
+    group_->setCurrentText(saved.multicast_address);
+    host_->setCurrentText(saved.host_address);
+    local_->setCurrentText(saved.local_address);
+    port_ = new QSpinBox;
+    port_->setRange(1, 65535);
+    port_->setValue(saved.local_port);
+    rotation_ = combo({tr("None"), tr("Y-up → NED"), tr("Z-up → NED")});
+    rotation_->setCurrentIndex(saved.data_rotation);
+    fields->addRow(tr("Protocol"), family_);
+    fields->addRow(tr("Multicast group"), group_);
+    fields->addRow(tr("Host address"), host_);
+    fields->addRow(tr("Local address"), local_);
+    fields->addRow(tr("Local port"), port_);
+    fields->addRow(tr("Output rotation"), rotation_);
+    auto *addresses = new QPushButton(tr("Refresh addresses"));
+    fields->addRow(addresses);
+    connect(family_, &QComboBox::currentIndexChanged, this, &mocap_manager::refreshAddresses);
+    connect(addresses, &QPushButton::clicked, this, &mocap_manager::refreshAddresses);
+    socket_ = new QPushButton;
+    layout->addWidget(socket_);
+    connect(socket_, &QPushButton::clicked, this, &mocap_manager::toggleSocket);
+    networkHint_ = hint();
+    layout->addWidget(networkHint_);
+    auto *advanced = new CollapsibleGroup;
+    advanced->setTitle(tr("Advanced settings"));
+    auto *options = new SettingsForm;
+    options->setContentsMargins(0, 0, 0, 0);
+    priority_ = combo(widget_helpers::Priority::keys);
+    priority_->setCurrentIndex(widget_helpers::Priority::index(service_->priority()));
+    refreshRate_ = new QSpinBox;
+    refreshRate_->setRange(1, 120);
+    refreshRate_->setSuffix(tr(" Hz"));
+    refreshRate_->setValue(QSettings().value("mocap_manager/inspector/refresh_rate_hz", 30).toInt());
+    connect(refreshRate_, &QSpinBox::valueChanged, this, [this](int rate) {
+        timer_.setInterval(1000 / rate);
+        QSettings().setValue("mocap_manager/inspector/refresh_rate_hz", rate);
+    });
+    options->addRow(tr("Acquisition priority"), priority_);
+    options->addRow(tr("Display refresh"), refreshRate_);
+    advanced->setContentLayout(options);
+    // The default fixed content height only fits the unwrapped form.
+    auto *content = options->parentWidget();
+    content->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    // Reserve the expanded width while collapsed so opening it never shifts the splitter.
+    const auto margins = advanced->layout()->contentsMargins();
+    advanced->setMinimumWidth(content->minimumSizeHint().width() + margins.left() + margins.right());
+    layout->addWidget(advanced);
+    layout->addStretch();
+    return page;
+}
+
+void mocap_manager::refreshAddresses()
+{
+    const bool ipv6 = family_->currentIndex() == 1;
+    const auto family = ipv6 ? QAbstractSocket::IPv6Protocol : QAbstractSocket::IPv4Protocol;
+    const bool preserve = sender() != family_;
+    const auto addresses = QNetworkInterface::allAddresses();
+    for (auto *box : {host_, local_, group_}) {
+        const auto previous = box->currentText();
+        box->clear();
+        if (box == group_)
+            box->addItems(ipv6 ? QStringList{"ff15::1511", "ff02::1"}
+                               : QStringList{MULTICAST_ADDRESS, "224.0.0.1"});
+        else {
+            box->addItem(box == host_ ? (ipv6 ? "::1" : "127.0.0.1") : (ipv6 ? "::" : "0.0.0.0"));
+            for (const auto &address : addresses)
+                if (address.protocol() == family && box->findText(address.toString()) < 0)
+                    box->addItem(address.toString());
+        }
+        if (preserve && !previous.isEmpty())
+            box->setCurrentText(previous);
     }
-    s.endGroup();
 }
 
-void mocap_manager::update_relay_sysid_list(QVector<uint8_t> new_sysids)
+void mocap_manager::toggleSocket()
 {
-    QStringList values;
-    for (auto id : new_sysids) values.append(QString::number(id));
-    const auto target = emit preferred_target(0, -1);
-    source_selection::sync_target(ui->cmbx_relay_sysid, values, QString::number(target.system));
-    if (ui->cmbx_relay_sysid->currentIndex() >= 0) {
-        const auto sysid = static_cast<uint8_t>(ui->cmbx_relay_sysid->currentText().toUInt());
-        update_relay_compids(sysid, emit get_compids(sysid));
-    } else source_selection::sync_target(ui->cmbx_relay_compid, {});
-    update_relay_controls();
+    if (service_->listening())
+        service_->closeSocket();
+    else {
+        mocap_settings settings;
+        settings.use_ipv6 = family_->currentIndex() == 1;
+        settings.local_port = port_->value();
+        settings.host_address = host_->currentText().trimmed();
+        settings.local_address = local_->currentText().trimmed();
+        settings.multicast_address = group_->currentText().trimmed();
+        settings.data_rotation = static_cast<mocap_rotation>(rotation_->currentIndex());
+        QThread::Priority priority = QThread::NormalPriority;
+        widget_helpers::Priority::key2value(priority_->currentText(), priority);
+        service_->open(settings, priority);
+    }
+    refresh();
 }
 
-void mocap_manager::update_relay_compids(uint8_t sysid, QVector<mavlink_enums::mavlink_component_id> compids)
+QWidget *mocap_manager::simulationPage()
 {
-    if (ui->cmbx_relay_sysid->currentIndex() < 0 ||
-        sysid != ui->cmbx_relay_sysid->currentText().toUInt()) return;
-    QStringList values;
-    for (auto id : compids) values.append(mavlink_enums::component_label(id));
-    const auto target = emit preferred_target(sysid, -1);
-    source_selection::sync_target(ui->cmbx_relay_compid, values,
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setSpacing(10);
+    simToggle_ = new QPushButton;
+    simToggle_->setObjectName("simulationToggle");
+    layout->addWidget(simToggle_);
+    auto *settings = new SettingsForm;
+    simId_ = new QSpinBox;
+    simId_->setRange(0, 256);
+    radius_ = new QDoubleSpinBox;
+    period_ = new QDoubleSpinBox;
+    for (auto *input : {radius_, period_}) {
+        input->setDecimals(3);
+        input->setMaximum(1000000);
+    }
+    period_->setMinimum(.011);
+    radius_->setSuffix(tr(" m"));
+    period_->setSuffix(tr(" s"));
+    settings->addRow(tr("Frame ID"), simId_);
+    settings->addRow(tr("Radius"), radius_);
+    settings->addRow(tr("Period"), period_);
+    layout->addLayout(settings);
+    auto *actions = new QHBoxLayout;
+    auto *reset = new QPushButton(tr("Reset"));
+    auto *apply = new QPushButton(tr("Apply"));
+    apply->setToolTip(tr("Save settings and restart the trajectory if simulation is running."));
+    actions->addWidget(reset);
+    actions->addWidget(apply);
+    layout->addLayout(actions);
+    simHint_ = hint();
+    connect(simId_, &QSpinBox::valueChanged, simHint_, &QLabel::clear);
+    connect(period_, &QDoubleSpinBox::valueChanged, simHint_, &QLabel::clear);
+    connect(radius_, &QDoubleSpinBox::valueChanged, simHint_, &QLabel::clear);
+    layout->addWidget(simHint_);
+    auto *description = hint();
+    description->setText(tr("Simulates takeoff, three circular laps and landing at 60 Hz. No socket is required. "
+                            "Use a frame ID distinct from live tracking."));
+    layout->addWidget(description);
+    layout->addStretch();
+    loadSimulation(service_->simulation());
+    connect(reset, &QPushButton::clicked, this, [this] { loadSimulation({}); });
+    connect(apply, &QPushButton::clicked, this, [this] { applySimulation(service_->simulation().enabled); });
+    connect(simToggle_, &QPushButton::clicked, this, [this] {
+        if (!service_->simulation().enabled)
+            applySimulation(true);
+        else {
+            auto s = service_->simulation();
+            s.enabled = false;
+            service_->simulate(s);
+            simHint_->clear();
+            refresh();
+        }
+    });
+    return page;
+}
+
+void mocap_manager::loadSimulation(const fake_mocap_settings &s)
+{
+    simId_->setValue(s.frame_id);
+    radius_->setValue(s.radius_m);
+    period_->setValue(s.period_s);
+    simHint_->clear();
+}
+
+void mocap_manager::applySimulation(bool enable)
+{
+    fake_mocap_settings s;
+    s.enabled = enable;
+    s.frame_id = simId_->value();
+    s.radius_m = radius_->value();
+    s.period_s = period_->value();
+    if (enable && snapshot_.frames.contains(s.frame_id) && !snapshot_.frames.value(s.frame_id).simulated) {
+        simHint_->setText(tr("This frame ID belongs to a live source. Choose another ID."));
+        return;
+    }
+    simHint_->setText(service_->simulate(s) ? tr("Settings applied.") : tr("Check the simulation settings."));
+    refresh();
+}
+
+void mocap_manager::refresh()
+{
+    auto next = service_->snapshot();
+    // Refresh selector models only on identity changes. Rebuilding an open
+    // combo box on every sample would interrupt editing.
+    if (!targetsDirty_) {
+        targetsDirty_ = next.frames.size() != snapshot_.frames.size();
+        for (const auto &frame : std::as_const(next.frames)) {
+            const auto old = snapshot_.frames.constFind(frame.id);
+            if (old == snapshot_.frames.cend() || old->simulated != frame.simulated) {
+                targetsDirty_ = true;
+                break;
+            }
+        }
+    }
+    snapshot_ = std::move(next);
+    const bool open = service_->listening();
+    const auto &sim = service_->simulation();
+    networkForm_->setEnabled(!open);
+    priority_->setEnabled(!open);
+    socket_->setText(open ? tr("Close socket") : tr("Open socket"));
+    simToggle_->setText(sim.enabled ? tr("Stop simulation") : tr("Start simulation"));
+    const bool stale =
+        snapshot_.lastPacket && QDateTime::currentMSecsSinceEpoch() - snapshot_.lastPacket > staleMs;
+    QString status = tr("UDP disconnected");
+    if (!service_->error().isEmpty())
+        status = tr("UDP connection error");
+    if (open) {
+        const auto &n = service_->network();
+        const QString state = !snapshot_.lastPacket ? tr("Listening")
+                              : stale               ? tr("No recent data")
+                                                    : tr("Receiving");
+        status = tr("%1   ·   %2   ·   %3   ·   UDP %4")
+                     .arg(state, n.host_address, n.multicast_address)
+                     .arg(n.local_port);
+    }
+    status_->setText(status);
+    status_->setToolTip(status);
+    networkHint_->setText(open && (!snapshot_.lastPacket || stale)
+                              ? tr("Waiting for packets. Check the sender, interface and UDP firewall settings.")
+                              : service_->error());
+    networkHint_->setVisible(!networkHint_->text().isEmpty());
+    simStatus_->setText(!sim.enabled         ? QString()
+                        : snapshot_.conflict ? tr("Simulation paused · ID conflict")
+                                             : tr("Simulating frame %1").arg(sim.frame_id));
+    frameCount_->setText(snapshot_.frames.size() == 1 ? tr("1 frame")
+                                                      : tr("%1 frames").arg(snapshot_.frames.size()));
+    const auto &routes = service_->relays();
+    stopAll_->setEnabled(open || sim.enabled ||
+                         std::any_of(routes.cbegin(), routes.cend(), [](const auto &r) { return r.enabled; }));
+    if (tabs_->currentIndex() == 0)
+        refreshFrames();
+    else {
+        refreshGroups();
+        refreshRelays();
+    }
+}
+
+void mocap_manager::refreshFrames()
+{
+    QList<int> ids;
+    const auto query = frameSearch_->text().trimmed();
+    for (const auto &f : std::as_const(snapshot_.frames))
+        if (frameName(f.id).contains(query, Qt::CaseInsensitive) ||
+            (f.simulated && tr("Simulated").contains(query, Qt::CaseInsensitive)))
+            ids << f.id;
+    // Keep search reachable when a filter alone hides all rows.
+    captureSplit_->widget(1)->setVisible(!snapshot_.frames.isEmpty());
+    syncRows(frames_, ids, [&](auto *item, int id) {
+        const auto f = snapshot_.frames.value(id);
+        item->setText(frameName(id) + (f.simulated ? tr(" · Simulated") : QString()));
+        item->setData(FrameRow::Stale, staleFrame(f));
+        item->setData(FrameRow::Valid, f.trackingValid);
+        item->setData(FrameRow::Frequency, tr("%1 Hz").arg(frequency(f)));
+        item->setData(FrameRow::State, tracking(f));
+        item->setData(FrameRow::Age, tr("%1 ms").arg(f.displayAgeMs));
+        item->setToolTip(item->text() + " · " + tracking(f));
+    });
+    refreshMeasurements();
+}
+
+void mocap_manager::refreshMeasurements()
+{
+    const int id = currentId(frames_);
+    captureSplit_->widget(2)->setVisible(id >= 0);
+    if (id != inspected_) {
+        fields_.clear();
+        measurements_->clear();
+        diagnostics_->clear();
+        inspected_ = id;
+        if (id >= 0) {
+            auto group = [&](QTreeWidget *view, QString name) {
+                auto *section = new QTreeWidgetItem(view, {name});
+                section->setFirstColumnSpanned(true);
+                section->setExpanded(true);
+                return section;
+            };
+            auto field = [&](QTreeWidgetItem *section, QString label, QString path) {
+                auto *row = new QTreeWidgetItem(section, {label});
+                fields_.insert(path, row);
+                auto *view = section->treeWidget();
+                auto *check = plot_signal_ui_helpers::createPlotCheckBox(
+                    view, QString("mocap/%1/%2").arg(id).arg(path), QString("Mocap | %1 %2").arg(id).arg(label));
+                view->setItemWidget(row, 2, check);
+            };
+            auto *position = group(measurements_, tr("Position (m)"));
+            for (QString axis : {"x", "y", "z"})
+                field(position, axis.toUpper(), "pos/" + axis);
+            auto *angles = group(measurements_, tr("Euler angles (rad)"));
+            field(angles, tr("Roll"), "euler/roll");
+            field(angles, tr("Pitch"), "euler/pitch");
+            field(angles, tr("Yaw"), "euler/yaw");
+            auto *quat = group(measurements_, tr("Quaternion"));
+            for (QString axis : {"qx", "qy", "qz", "qw"})
+                field(quat, axis, "quat/" + axis);
+            quat->setExpanded(false);
+            auto *info = group(diagnostics_, tr("Frame information"));
+            field(info, tr("Timestamp (ms)"), "time_ms");
+            field(info, tr("Frequency (Hz)"), "freq_hz");
+            field(info, tr("Tracking valid"), "trackingValid");
+            field(info, tr("Frame age (ms)"), "common/frame_age_ms");
+            auto *queue = group(diagnostics_, tr("Acquisition queue (shared)"));
+            field(queue, tr("Bytes"), "common/queue/bytes");
+            field(queue, tr("Frames"), "common/queue/frames");
+        }
+    }
+    if (id < 0)
+        return;
+    const auto f = snapshot_.frames.value(id);
+    frameTitle_->setText(frameName(id) + "  ·  " + tracking(f) + (f.simulated ? tr("  ·  Simulated") : QString()));
+    auto set = [this](QString key, QString value) { fields_.value(key)->setText(1, value); };
+    auto number = [&](QString key, double value) { set(key, QString::number(value, 'f', 6)); };
+    if (frameTabs_->currentIndex() == 0) {
+        number("pos/x", f.x);
+        number("pos/y", f.y);
+        number("pos/z", f.z);
+        number("quat/qx", f.qx);
+        number("quat/qy", f.qy);
+        number("quat/qz", f.qz);
+        number("quat/qw", f.qw);
+        number("euler/roll", f.roll);
+        number("euler/pitch", f.pitch);
+        number("euler/yaw", f.yaw);
+    } else {
+        set("time_ms", QString::number(f.time_ms));
+        set("freq_hz", frequency(f));
+        set("trackingValid", f.trackingValid ? tr("Yes") : tr("No"));
+        set("common/frame_age_ms", QString::number(f.displayAgeMs));
+        set("common/queue/bytes", QString::number(snapshot_.bytes));
+        set("common/queue/frames", QString::number(snapshot_.queued));
+    }
+}
+
+QWidget *mocap_manager::bridgePage()
+{
+    bridgeSplit_ = new QSplitter;
+    bridgeSplit_->setChildrenCollapsible(false);
+    groups_ = new QListWidget;
+    widget_helpers::PanelStyle::list(groups_, widget_helpers::PanelStyle::List::Groups);
+    bridgeSplit_->addWidget(groups_);
+    auto *browser = new QWidget(bridgeSplit_);
+    auto *middle = new QVBoxLayout(browser);
+    middle->setContentsMargins(0, 0, 0, 0);
+    auto *actions = new QHBoxLayout;
+    relaySearch_ = new QLineEdit;
+    relaySearch_->setPlaceholderText(tr("Search relays"));
+    relaySearch_->setClearButtonEnabled(true);
+    auto *add = new QPushButton(tr("Add relay"));
+    relaySearch_->setMinimumWidth(relaySearch_->sizeHint().width());
+    actions->addWidget(relaySearch_, 1);
+    actions->addWidget(add);
+    middle->addLayout(actions);
+    relays_ = new QListWidget;
+    relays_->setObjectName("relays");
+    widget_helpers::installConnectionRows(relays_);
+    middle->addWidget(relays_, 1);
+    relayTabs_ = new QTabWidget;
+    widget_helpers::PanelStyle::tabs(relayTabs_);
+    bridgeSplit_->addWidget(relayTabs_);
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setSpacing(10);
+    auto *fields = new SettingsForm;
+    source_ = combo();
+    system_ = combo();
+    component_ = combo();
+    output_ = combo();
+    message_ = combo({messageName(0), messageName(1)});
+    rate_ = new QSpinBox;
+    rate_->setRange(0, 1000);
+    rate_->setSuffix(tr(" Hz"));
+    rate_->setSpecialValueText(tr("On arrival"));
+    relayPriority_ = combo(widget_helpers::Priority::keys);
+    fields->addRow(tr("Source frame"), source_);
+    fields->addRow(tr("System ID"), system_);
+    fields->addRow(tr("Component ID"), component_);
+    fields->addRow(tr("Output port"), output_);
+    fields->addRow(tr("Message type"), message_);
+    fields->addRow(tr("Stream rate"), rate_);
+    fields->addRow(tr("Priority"), relayPriority_);
+    layout->addLayout(fields);
+    auto *buttons = new QHBoxLayout;
+    revert_ = new QPushButton;
+    apply_ = new QPushButton;
+    buttons->addWidget(revert_);
+    buttons->addWidget(apply_);
+    layout->addLayout(buttons);
+    remove_ = new QPushButton(tr("Delete relay"));
+    layout->addWidget(remove_);
+    missingTarget_ = hint();
+    missingTarget_->setText(tr("Select an available frame, system, component and output port."));
+    layout->addWidget(missingTarget_);
+    relayHint_ = hint();
+    layout->addWidget(relayHint_);
+    layout->addStretch();
+    relayTabs_->addTab(scrollPage(page), tr("Configuration"));
+    auto *details = new QWidget;
+    auto *detailLayout = new QVBoxLayout(details);
+    detailLayout->setSpacing(10);
+    auto section = [detailLayout](const QString &title) {
+        auto *heading = new QLabel(title);
+        auto font = heading->font();
+        font.setBold(true);
+        heading->setFont(font);
+        detailLayout->addWidget(heading);
+
+        auto *body = new QFrame;
+        body->setObjectName("relaySection");
+        body->setStyleSheet("QFrame#relaySection { background-color: rgba(0, 0, 0, 27); }");
+        auto *form = new SettingsForm;
+        form->setContentsMargins(8, 8, 8, 8);
+        body->setLayout(form);
+        detailLayout->addWidget(body);
+        return form;
+    };
+    auto field = [](SettingsForm *form, const QString &label) {
+        auto *value = new QLabel;
+        value->setTextFormat(Qt::PlainText);
+        value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        form->addRow(label, value);
+        return value;
+    };
+    auto *sourceInfo = section(tr("Source"));
+    relaySource_ = field(sourceInfo, tr("Frame"));
+    relayTracking_ = field(sourceInfo, tr("Tracking"));
+    relayFrequency_ = field(sourceInfo, tr("Frequency"));
+    relayAge_ = field(sourceInfo, tr("Frame age"));
+    auto *relayInfo = section(tr("Relay"));
+    relayStatus_ = field(relayInfo, tr("Status"));
+    relayPort_ = field(relayInfo, tr("Output port"));
+    relayPort_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    relayPort_->setWordWrap(true);
+    relayPortState_ = field(relayInfo, tr("Port state"));
+    relaySystem_ = field(relayInfo, tr("System ID"));
+    relayComponent_ = field(relayInfo, tr("Component ID"));
+    relayMessage_ = field(relayInfo, tr("Message type"));
+    relayRate_ = field(relayInfo, tr("Stream rate"));
+    detailLayout->addStretch();
+    relayTabs_->addTab(scrollPage(details), tr("Details"));
+    connect(relayTabs_, &QTabWidget::currentChanged, this, [this](int index) {
+        if (index == 1)
+            refreshRelays();
+    });
+    bridgeSplit_->setSizes({220, 505, 420});
+
+    connect(groups_, &QListWidget::currentItemChanged, this, [this] {
+        adding_ = false;
+        refreshRelays();
+    });
+    connect(relaySearch_, &QLineEdit::textChanged, this, &mocap_manager::refreshRelays);
+    connect(relays_, &QListWidget::currentItemChanged, this, [this] {
+        adding_ = false;
+        loadRelay(currentId(relays_, 0));
+    });
+    connect(relays_, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
+        service_->setEnabled(item->data(Qt::UserRole).toInt(), item->checkState() == Qt::Checked);
+        refreshRelays();
+    });
+    for (auto *box : {source_, component_, output_})
+        connect(box, &QComboBox::currentIndexChanged, this, &mocap_manager::updateApply);
+    connect(system_, &QComboBox::currentIndexChanged, this, [this] {
+        component_->clear();
+        component_->setProperty("selectedSource", QVariant());
+        refreshTargets();
+    });
+    connect(add, &QPushButton::clicked, this, [this] {
+        QSignalBlocker block(relays_);
+        relays_->setCurrentRow(-1);
+        adding_ = true;
+        loadRelay(0);
+    });
+    connect(apply_, &QPushButton::clicked, this, &mocap_manager::applyRelay);
+    connect(revert_, &QPushButton::clicked, this, [this] {
+        adding_ = false;
+        if (editing_)
+            loadRelay(editing_);
+        else
+            refreshRelays();
+    });
+    connect(remove_, &QPushButton::clicked, this, [this] {
+        if (editing_)
+            service_->removeRelay(editing_);
+        refreshGroups();
+        refreshRelays();
+    });
+    return bridgeSplit_;
+}
+
+void mocap_manager::refreshGroups()
+{
+    QList<int> ids = snapshot_.frames.keys();
+    for (const auto &r : service_->relays())
+        if (!ids.contains(r.frameid))
+            ids << r.frameid;
+    std::sort(ids.begin(), ids.end());
+    ids.prepend(-1);
+    syncRows(groups_, ids, [this](auto *item, int id) {
+        auto label = id < 0 ? tr("All relays") : frameName(id);
+        if (id >= 0 && !snapshot_.frames.contains(id))
+            label += tr(" · Offline");
+        item->setText(label);
+        item->setTextAlignment(Qt::AlignCenter);
+        item->setToolTip(label);
+    });
+}
+
+QString mocap_manager::relayState(const mocap_relay_settings &r) const
+{
+    if (!r.enabled)
+        return tr("Disabled");
+    if (!ports_->is_enabled(r.Port_Name))
+        return tr("Port offline");
+    if (!snapshot_.frames.contains(r.frameid))
+        return tr("Waiting for frame");
+    const auto f = snapshot_.frames.value(r.frameid);
+    if (f.simulated != r.simulated)
+        return tr("Source mismatch");
+    if (!f.trackingValid || staleFrame(f))
+        return tracking(f);
+    return tr("Enabled");
+}
+
+void mocap_manager::refreshRelays()
+{
+    const auto &routes = service_->relays();
+    const int filter = currentId(groups_);
+    const auto query = relaySearch_->text().trimmed();
+    auto title = [&](const auto &r) {
+        return tr("%1%2 → %3   ·   %4")
+            .arg(frameName(r.frameid), r.simulated ? tr(" (sim)") : QString(), r.Port_Name,
+                 r.update_rate_hz ? tr("%1 Hz").arg(r.update_rate_hz) : tr("On arrival"));
+    };
+    auto subtitle = [&](const auto &r) {
+        return tr("SYS %1 · COMP %2 · %3").arg(r.sysid).arg(int(r.compid)).arg(messageName(r.msg_option));
+    };
+    QList<int> ids;
+    for (auto it = routes.cbegin(); it != routes.cend(); ++it)
+        if ((filter < 0 || it->frameid == filter) &&
+            (title(*it) + " " + subtitle(*it)).contains(query, Qt::CaseInsensitive))
+            ids << it.key();
+    syncRows(
+        relays_, ids,
+        [&](auto *item, int id) {
+            const auto &r = routes[id];
+            item->setText(title(r));
+            item->setData(Qt::UserRole + 1, relayState(r));
+            item->setData(Qt::UserRole + 2, subtitle(r));
+            item->setCheckState(r.enabled ? Qt::Checked : Qt::Unchecked);
+            item->setToolTip(title(r) + "\n" + subtitle(r) + "\n" + relayState(r));
+        },
+        !adding_);
+    if (!adding_ && currentId(relays_, 0) != editing_)
+        loadRelay(currentId(relays_, 0));
+    bridgeSplit_->widget(2)->setVisible(editing_ || adding_);
+    if (editing_ && relayTabs_->currentIndex() == 1) {
+        const auto &r = routes[editing_];
+        const auto f = snapshot_.frames.value(r.frameid);
+        const bool present = f.sequence && f.simulated == r.simulated;
+        const auto unavailable = QStringLiteral("—");
+        relaySource_->setText(frameName(r.frameid) + (r.simulated ? tr(" · Simulated") : QString()));
+        relayTracking_->setText(present ? tracking(f) : tr("Unavailable"));
+        relayFrequency_->setText(present ? tr("%1 Hz").arg(frequency(f)) : unavailable);
+        relayAge_->setText(present ? tr("%1 ms").arg(f.displayAgeMs) : unavailable);
+        relayStatus_->setText(relayState(r));
+        relayPort_->setText(r.Port_Name);
+        relayPort_->setToolTip(r.Port_Name);
+        relayPortState_->setText(ports_->is_enabled(r.Port_Name) ? tr("Open") : tr("Offline"));
+        relaySystem_->setText(QString::number(r.sysid));
+        relayComponent_->setText(QString::number(int(r.compid)));
+        relayMessage_->setText(messageName(r.msg_option));
+        relayRate_->setText(r.update_rate_hz ? tr("%1 Hz").arg(r.update_rate_hz) : tr("On arrival"));
+    }
+    if ((adding_ || editing_) && targetsDirty_)
+        refreshTargets();
+}
+
+void mocap_manager::loadRelay(int id)
+{
+    editing_ = id;
+    bridgeSplit_->widget(2)->setVisible(id || adding_);
+    if (!id && !adding_)
+        return;
+    relayTabs_->setCurrentIndex(0);
+    relayTabs_->setTabEnabled(1, id != 0);
+    remove_->setVisible(id != 0);
+    apply_->setText(id ? tr("Apply") : tr("Add and enable"));
+    revert_->setText(id ? tr("Revert") : tr("Cancel"));
+    relayHint_->clear();
+    const auto r = service_->relays().value(id);
+    const int frame = id ? r.frameid : currentId(groups_);
+    const bool sim = id ? r.simulated : snapshot_.frames.value(frame).simulated;
+    auto reset = [](QComboBox *box, const QString &requested) {
+        QSignalBlocker block(box);
+        box->clear();
+        box->setProperty("selectedSource", requested);
+    };
+    reset(source_, frame < 0 ? QString() : frameName(frame) + (sim ? tr(" · Simulated") : QString()));
+    reset(system_, id ? QString::number(r.sysid) : QString());
+    reset(component_, id ? mavlink_enums::component_label(r.compid) : QString());
+    reset(output_, id ? r.Port_Name : QString());
+    message_->setCurrentIndex(r.msg_option);
+    rate_->setValue(r.update_rate_hz);
+    relayPriority_->setCurrentIndex(widget_helpers::Priority::index(static_cast<QThread::Priority>(r.priority)));
+    refreshTargets();
+}
+
+void mocap_manager::refreshTargets()
+{
+    targetsDirty_ = false;
+    QStringList frames, systems, components;
+    for (const auto &f : std::as_const(snapshot_.frames))
+        frames << frameName(f.id) + (f.simulated ? tr(" · Simulated") : QString());
+    // Offline routes remain editable. Retain exactly their saved identities,
+    // never an arbitrary substitute from the available devices.
+    const auto saved = service_->relays().value(editing_);
+    const auto savedFrame = frameName(saved.frameid) + (saved.simulated ? tr(" · Simulated") : QString());
+    const bool offline = editing_ && !frames.contains(savedFrame);
+    if (offline)
+        frames << savedFrame;
+    source_selection::sync_target(source_, frames);
+    int row = 0;
+    for (const auto &f : std::as_const(snapshot_.frames)) {
+        source_->setItemData(row, f.id, Qt::UserRole);
+        source_->setItemData(row++, f.simulated, Qt::UserRole + 1);
+    }
+    if (offline) {
+        source_->setItemData(row, saved.frameid, Qt::UserRole);
+        source_->setItemData(row, saved.simulated, Qt::UserRole + 1);
+    }
+    for (auto id : mavlink_->get_sysids())
+        systems << QString::number(id);
+    if (editing_)
+        systems << QString::number(saved.sysid);
+    source_selection::sync_target(system_, systems, QString::number(mavlink_->latest_target().system));
+    const int sys = system_->currentText().toInt();
+    const auto target = mavlink_->latest_target(sys);
+    if (sys)
+        for (auto id : mavlink_->get_compids(sys))
+            components << mavlink_enums::component_label(id);
+    if (editing_ && sys == saved.sysid)
+        components << mavlink_enums::component_label(saved.compid);
+    source_selection::sync_target(
+        component_, components,
         mavlink_enums::component_label(static_cast<mavlink_enums::mavlink_component_id>(target.component)));
-    if (ui->cmbx_relay_port_name->currentIndex() < 0)
-        source_selection::sync_target(ui->cmbx_relay_port_name, emit get_port_names(), target.port);
-    update_relay_controls();
+    QStringList outputs = ports_->get_names();
+    if (editing_)
+        outputs << saved.Port_Name;
+    source_selection::sync_target(output_, outputs, target.port);
+    updateApply();
 }
 
-void mocap_manager::on_cmbx_relay_sysid_currentTextChanged(const QString &arg1)
+void mocap_manager::updateApply()
 {
-    //update compids:
-    if (!arg1.isEmpty())
-    {
-        const QSignalBlocker blocker(ui->cmbx_relay_compid);
-        ui->cmbx_relay_compid->clear();
-        ui->cmbx_relay_compid->setProperty("selectedSource", QVariant());
-        uint8_t current_sysid = arg1.toInt();
-        update_relay_compids(current_sysid, emit get_compids(current_sysid));
-    }
+    const bool ready = source_->currentIndex() >= 0 && system_->currentIndex() >= 0 &&
+                       component_->currentIndex() >= 0 && output_->currentIndex() >= 0;
+    apply_->setEnabled(ready);
+    missingTarget_->setVisible(!ready);
 }
 
-void mocap_manager::refresh_relay(void)
+void mocap_manager::applyRelay()
 {
-    //update frame_ids:
-    update_relay_mocap_frame_ids(mocap_data->get_ids());
-
-    //update sysids:
-    update_relay_sysid_list(emit get_sysids());
-
-    //update compids:
-    uint8_t current_sysid = ui->cmbx_relay_sysid->currentText().toInt();
-    update_relay_compids(current_sysid, emit get_compids(current_sysid));
-
-    //update port names:
-    update_relay_port_list(emit get_port_names());
-}
-
-
-
-
-void mocap_manager::terminate_mocap_relay_thread(void)
-{
-    // Tell threads to quit
-    for (auto *relay : std::as_const(mocap_relay)) {
-        relay->requestInterruption();
-    }
-
-    for (auto *relay : std::as_const(mocap_relay)) {
-        relay->wait();
-        delete relay;
-    }
-
-    mocap_relay.clear();
-    while (ui->tableWidget_mocap_relay->rowCount() > 0) {
-        ui->tableWidget_mocap_relay->removeRow(ui->tableWidget_mocap_relay->rowCount() - 1);
-    }
-}
-
-
-
-void mocap_manager::on_btn_relay_add_clicked()
-{
-    if (ui->cmbx_relay_frameid->currentIndex() < 0 || ui->cmbx_relay_sysid->currentIndex() < 0 ||
-        ui->cmbx_relay_compid->currentIndex() < 0 || ui->cmbx_relay_port_name->currentIndex() < 0) return;
-
-    mocap_relay_settings relay_settings;
-    relay_settings.frameid = ui->cmbx_relay_frameid->currentText().toInt();
-    relay_settings.sysid = ui->cmbx_relay_sysid->currentText().toUInt();
-    mavlink_enums::get_compid(relay_settings.compid, ui->cmbx_relay_compid->currentText());
-    relay_settings.Port_Name = ui->cmbx_relay_port_name->currentText();
-    enum_helpers::key2value(ui->cmbx_relay_msg_type->currentText(), relay_settings.msg_option);
-    QThread::Priority temp_priority;
-    widget_helpers::Priority::key2value(ui->cmbx_relay_priority->currentText(), temp_priority);
-    relay_settings.priority = static_cast<int>(temp_priority);
-    relay_settings.update_rate_hz = ui->relayRate->value();
-
-    // Validate relay settings
-    if (relay_settings.frameid < 0) {
-        qWarning() << "Invalid frame ID:" << relay_settings.frameid;
+    if (!apply_->isEnabled())
+        return;
+    mocap_relay_settings r = service_->relays().value(editing_);
+    r.frameid = source_->currentData().toInt();
+    r.simulated = source_->currentData(Qt::UserRole + 1).toBool();
+    r.sysid = system_->currentText().toUInt();
+    if (!mavlink_enums::get_compid(r.compid, component_->currentText()))
+        return;
+    r.Port_Name = output_->currentText();
+    r.msg_option = static_cast<mocap_relay_settings::mocap_relay_msg_opt>(message_->currentIndex());
+    r.update_rate_hz = rate_->value();
+    QThread::Priority priority = QThread::NormalPriority;
+    widget_helpers::Priority::key2value(relayPriority_->currentText(), priority);
+    r.priority = priority;
+    const int id = service_->saveRelay(editing_, r);
+    if (!id) {
+        relayHint_->setText(tr("A relay already uses this frame, port, system and component."));
         return;
     }
-    if (relay_settings.Port_Name.isEmpty()) {
-        qWarning() << "Port name cannot be empty";
-        return;
-    }
-
-    // Check for duplicate relays
-    for (const auto& existing_relay : mocap_relay) {
-        mocap_relay_settings existing_settings;
-        existing_relay->get_settings(&existing_settings);
-        if (existing_settings.frameid == relay_settings.frameid &&
-            existing_settings.Port_Name == relay_settings.Port_Name &&
-            existing_settings.sysid == relay_settings.sysid && existing_settings.compid == relay_settings.compid) {
-            qWarning() << "Relay already exists for frame" << relay_settings.frameid << "on port" << relay_settings.Port_Name;
-            return;
-        }
-    }
-
-    generic_thread_settings thread_settings_;
-    widget_helpers::Priority::key2value(ui->cmbx_relay_priority->currentText(), thread_settings_.priority);
-
-
-    Generic_Port *port = nullptr;
-    if (!(emit get_port_pointer(relay_settings.Port_Name, &port)) || !port) {
-        qWarning() << "Failed to find port:" << relay_settings.Port_Name;
-        return;
-    }
-    auto *relay = new mocap_relay_thread(this, &thread_settings_, &relay_settings, &mocap_data);
-    connect(relay, &mocap_relay_thread::write_to_port, port, &Generic_Port::write_to_port, Qt::QueuedConnection);
-    mocap_relay.push_back(relay);
-    repopulate_relay_table();
-
-    // Persist relays list
-    QSettings s; s.beginGroup("mocap_manager");
-    s.setValue("relay/count", mocap_relay.size());
-    for (int i = 0; i < mocap_relay.size(); ++i) {
-        mocap_relay_settings rs; mocap_relay[i]->get_settings(&rs);
-        s.beginGroup(QString("relay/%1").arg(i));
-        s.setValue("frameid", rs.frameid);
-        s.setValue("Port_Name", rs.Port_Name);
-        s.setValue("msg_option", static_cast<int>(rs.msg_option));
-        s.setValue("sysid", rs.sysid);
-        s.setValue("compid", static_cast<int>(rs.compid));
-        s.setValue("update_rate_hz", rs.update_rate_hz);
-        s.setValue("priority", static_cast<int>(rs.priority));
-        s.endGroup();
-    }
-    s.endGroup();
+    adding_ = false;
+    if (currentId(groups_) >= 0 && currentId(groups_) != r.frameid)
+        groups_->setCurrentRow(0);
+    relaySearch_->clear();
+    refreshRelays();
+    for (int i = 0; i < relays_->count(); ++i)
+        if (relays_->item(i)->data(Qt::UserRole).toInt() == id)
+            relays_->setCurrentRow(i);
+    loadRelay(id);
 }
-
-void mocap_manager::on_btn_relay_delete_clicked()
-{
-    if (!mocap_relay.isEmpty())
-    {
-        int row_ind = ui->tableWidget_mocap_relay->currentRow();
-        if (row_ind < 0 || row_ind >= mocap_relay.length()) return;
-
-        auto *relay = mocap_relay.takeAt(row_ind);
-        relay->requestInterruption();
-        relay->wait();
-        delete relay;
-        ui->tableWidget_mocap_relay->removeRow(row_ind);
-        if (ui->tableWidget_mocap_relay->rowCount() < 1) ui->btn_relay_delete->setVisible(false);
-
-        // Persist updated relays list
-        QSettings s; s.beginGroup("mocap_manager");
-        s.setValue("relay/count", mocap_relay.size());
-        for (int i = 0; i < mocap_relay.size(); ++i) {
-            mocap_relay_settings rs; mocap_relay[i]->get_settings(&rs);
-            s.beginGroup(QString("relay/%1").arg(i));
-            s.setValue("frameid", rs.frameid);
-            s.setValue("Port_Name", rs.Port_Name);
-            s.setValue("msg_option", static_cast<int>(rs.msg_option));
-            s.setValue("sysid", rs.sysid);
-            s.setValue("compid", static_cast<int>(rs.compid));
-            s.setValue("update_rate_hz", rs.update_rate_hz);
-            s.setValue("priority", static_cast<int>(rs.priority));
-            s.endGroup();
-        }
-        s.endGroup();
-
-    } else ui->btn_relay_delete->setVisible(false);
-}
-
-
-void mocap_manager::on_tableWidget_mocap_relay_itemSelectionChanged()
-{
-    int row_ind = ui->tableWidget_mocap_relay->currentRow();
-    if (row_ind < 0 || row_ind >= mocap_relay.length()) ui->btn_relay_delete->setVisible(false);
-    else ui->btn_relay_delete->setVisible(true);
-}
-

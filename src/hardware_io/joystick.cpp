@@ -1,5 +1,3 @@
-#include <QSaveFile>
-#include <cmath>
 /****************************************************************************
  *
  *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
@@ -37,6 +35,8 @@
 #include "hardware_io/joystick.h"
 #include "mavlink_communication/remote_control_manager.h"
 
+#include <QSaveFile>
+#include <cmath>
 #include <QDebug>
 #include <QFile>
 #include <QTimer>

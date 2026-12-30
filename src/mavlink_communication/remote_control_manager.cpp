@@ -1,5 +1,3 @@
-#include <QSemaphore>
-#include <QTimer>
 /****************************************************************************
  *
  *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
@@ -33,6 +31,9 @@
  *       the source code, as stated in the GNU Affero General Public License.
  *
  ****************************************************************************/
+
+#include <QSemaphore>
+#include <QTimer>
 
 #include "mavlink_communication/remote_control_manager.h"
 #include "hardware_io/joystick.h"

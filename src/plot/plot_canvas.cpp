@@ -1,3 +1,37 @@
+/****************************************************************************
+ *
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License as published by
+ *    the Free Software Foundation, either version 3 of the License, or
+ *    (at your option) any later version.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License Version 3 for more details.
+ *
+ *    You should have received a copy of the
+ *    GNU Affero General Public License Version 3
+ *    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ *    1. Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions, and the following disclaimer.
+ *    2. Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions, and the following disclaimer in
+ *       the documentation and/or other materials provided with the
+ *       distribution.
+ *    3. No ownership or credit shall be claimed by anyone not mentioned in
+ *       the above copyright statement.
+ *    4. Any redistribution or public use of this software, in whole or in part,
+ *       whether standalone or as part of a different project, must remain
+ *       under the terms of the GNU Affero General Public License Version 3,
+ *       and all distributions in binary form must be accompanied by a copy of
+ *       the source code, as stated in the GNU Affero General Public License.
+ *
+ ****************************************************************************/
+
 #include "plot/plot_canvas.h"
 #include "plot/plot_signal_registry.h"
 
@@ -25,7 +59,8 @@ static QQuaternion bodyToWorld(double roll, double pitch, double yaw)
 
 PlotCanvas::PlotCanvas(QWidget* parent) : QWidget(parent) {
     setAutoFillBackground(true);
-    setMinimumSize(200, 150);
+    setMinimumSize(200, 220);
+    setFocusPolicy(Qt::ClickFocus); // Let a plot click finish inline title editing.
     // Set up a palette of contrasting colors (10 common distinct hues)
     paletteColors_ = {
         QColor(0xE6,0x7E,0x22), // orange
@@ -42,7 +77,10 @@ PlotCanvas::PlotCanvas(QWidget* parent) : QWidget(parent) {
     // Initialize throttling timer
     monotonic_.start();
     throttleTimer_.setSingleShot(true);
-    connect(&throttleTimer_, &QTimer::timeout, this, [this]{ QWidget::update(); });
+    connect(&throttleTimer_, &QTimer::timeout, this, [this] {
+        lastUpdateMs_ = monotonic_.elapsed();
+        update();
+    });
 
     // Initialize 3D camera
     resetCamera();
@@ -72,7 +110,7 @@ void PlotCanvas::setRegistry(PlotSignalRegistry* reg) {
         // Only repaint on data for signals that are currently enabled (visible)
         connect(registry_, &PlotSignalRegistry::samplesAppended, this, [this](const QString& id){
             // If data-driven repaints are disabled, ignore sample events; the force timer drives repaints
-            if (!dataDrivenRepaint_) return;
+            if (!dataDrivenRepaint_ || paused_ || !isVisible()) return;
             if (mode_ == Mode3D) {
                 bool anyGroupEnabled = false;
                 for (const auto& g : groups3D_) {
@@ -93,7 +131,7 @@ void PlotCanvas::setRegistry(PlotSignalRegistry* reg) {
             if (!enabledIds_.isEmpty() && enabledIds_.contains(id)) requestRepaint();
         });
         connect(registry_, &PlotSignalRegistry::signalsChanged, this, [this]{ requestRepaint(); });
-        connect(registry_, &PlotSignalRegistry::samplesCleared, this, [this]{ legendTopLeft_ = QPoint(-1,-1); update(); });
+        connect(registry_, &PlotSignalRegistry::samplesCleared, this, [this]{ frozen_.clear(); legendTopLeft_.reset(); update(); });
         connect(registry_, &PlotSignalRegistry::epochChanged, this, [this](qint64){ update(); });
     }
 }
@@ -215,13 +253,34 @@ void PlotCanvas::setSignalOffset(const QString& id, double b) { offsetById_[id] 
 void PlotCanvas::setSignalInvert(const QString& id, bool invert) { invertById_[id] = invert; }
 void PlotCanvas::setSignalLegendEquation(const QString& id, bool enabled) { legendMathById_[id] = enabled; }
 
-void PlotCanvas::setPaused(bool paused) {
+QVector<PlotSignalSample> PlotCanvas::samplesFor(const QString &id) const
+{
+    return paused_ ? frozen_.value(id) : registry_->getSamples(id);
+}
+
+void PlotCanvas::setPaused(bool paused)
+{
+    if (paused == paused_) return;
     paused_ = paused;
-    if (paused_) {
-        // capture freeze time in UTC ns
-        pausedTimeNs_ = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch() * 1000000LL;
+    throttleTimer_.stop();
+    if (paused_ && registry_) {
+        // A timestamp alone cannot protect a paused view from buffer eviction.
+        frozen_ = registry_->snapshot();
+        pausedTimeNs_ = QDateTime::currentMSecsSinceEpoch() * 1000000LL;
+    } else {
+        frozen_.clear();
     }
     update();
+}
+
+void PlotCanvas::fitView()
+{
+    if (mode_ == Mode3D) {
+        autoRangeCamera();
+    } else {
+        fitY_ = true;
+        update();
+    }
 }
 
 void PlotCanvas::resetCamera() {
@@ -229,6 +288,20 @@ void PlotCanvas::resetCamera() {
     cameraOrientation_ = QQuaternion::fromEulerAngles(-176.0f, -115.0f, 77.0f);
     cameraOrientation_.normalize();
     autoRangeCamera();
+}
+
+QStringList Plot3DGroup::activeSignals() const
+{
+    QStringList ids = signalIds;
+    if (attitudeMode == "Euler") ids << rollSignal << pitchSignal << yawSignal;
+    if (attitudeMode == "Quaternion") ids << qxSignal << qySignal << qzSignal << qwSignal;
+    return ids;
+}
+
+bool Plot3DGroup::hasDistinctSignals() const
+{
+    auto ids = activeSignals();
+    return signalIds.size() == 3 && !ids.contains(QString()) && !ids.removeDuplicates();
 }
 
 void PlotCanvas::setGroups3D(const QVector<Plot3DGroup>& groups)
@@ -241,7 +314,10 @@ void PlotCanvas::setGroups3D(const QVector<Plot3DGroup>& groups)
     };
     const auto old = enabledNames(groups3D_);
     groups3D_ = groups;
-    const auto names = enabledNames(groups);
+    // Inline edits may temporarily leave an axis empty or mapped twice.
+    for (auto &group : groups3D_)
+        if (group.enabled && !group.hasDistinctSignals()) group.enabled = false;
+    const auto names = enabledNames(groups3D_);
     if (old != names) {
         if (!names.contains(followGroup_)) followGroup_.clear();
         if (old.isEmpty()) fitPending_ = true;
@@ -266,7 +342,7 @@ QVector<PlotCanvas::GroupSample> PlotCanvas::groupSamples(const Plot3DGroup& gro
     qint64 start = std::numeric_limits<qint64>::min();
     qint64 end = std::numeric_limits<qint64>::max();
     for (const auto& id : group.signalIds) {
-        auto samples = registry_->getSamples(id);
+        auto samples = samplesFor(id);
         if (samples.isEmpty()) return result;
         start = qMax(start, samples.first().t_ns);
         end = qMin(end, samples.last().t_ns);
@@ -327,11 +403,13 @@ QColor PlotCanvas::pickColorFor(const QString& id) const {
 }
 
 void PlotCanvas::requestRepaint() {
-    if (paused_) return; // ignore while paused
+    if (!isVisible()) return;
+    if (paused_) { update(); return; } // allow edits to the frozen view
     if (maxRateHz_ <= 0) { QWidget::update(); return; }
     const int minIntervalMs = qMax(1, int(1000.0 / double(maxRateHz_) + 0.5));
     const qint64 nowMs = monotonic_.elapsed();
     if (lastUpdateMs_ < 0 || (nowMs - lastUpdateMs_) >= minIntervalMs) {
+        throttleTimer_.stop();
         lastUpdateMs_ = nowMs;
         QWidget::update();
         return;
@@ -344,6 +422,7 @@ void PlotCanvas::requestRepaint() {
 
 void PlotCanvas::paintEvent(QPaintEvent* ev) {
     Q_UNUSED(ev);
+    titleTargets_ = {};
     QPainter p(this);
     p.fillRect(rect(), bgColor_.isValid() ? bgColor_ : palette().base());
 
@@ -370,31 +449,46 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
     // Provisional plot rect to estimate ticks first (will recompute after measuring labels)
     QRectF plotRect = rect().adjusted(40, 10, -10, -25);
 
-    // Compute y-range if auto (based on transformed values)
-    double yMin = yMin_, yMax = yMax_;
-    if (yAutoExpand_ || yAutoShrink_) {
-        bool any = false;
-        double mn = 0, mx = 0;
-        for (const auto& id : enabledIds_) {
-            auto samples = registry_->getSamples(id);
-            for (const auto& s : samples) {
-                if (s.t_ns < start_ns) continue;
-                double yv;
-                if (!transformValue(id, s.value, yv)) continue; // skip invalid (e.g., division by zero)
-                if (!any) { mn = mx = yv; any = true; }
-                else { mn = qMin(mn, yv); mx = qMax(mx, yv); }
+    // Transform the visible interval once. Bounds and drawing must use the
+    // same samples even when the producer appends during a paint event.
+    QVector<QVector<PlotSignalSample>> series;
+    series.reserve(enabledIds_.size());
+    double mn = std::numeric_limits<double>::infinity();
+    double mx = -mn;
+    for (const auto &id : std::as_const(enabledIds_)) {
+        const auto samples = samplesFor(id);
+        auto first = std::lower_bound(samples.cbegin(), samples.cend(), start_ns,
+                                      [](const PlotSignalSample &s, qint64 t) { return s.t_ns < t; });
+        auto &points = series.emplaceBack();
+        points.reserve(samples.cend() - first);
+        for (auto it = first; it != samples.cend() && it->t_ns <= now_ns; ++it) {
+            double value;
+            if (transformValue(id, it->value, value) && (!yLog_ || value > 0)) {
+                mn = qMin(mn, value);
+                mx = qMax(mx, value);
+            } else {
+                // Preserve a gap at invalid samples rather than connecting across it.
+                value = std::numeric_limits<double>::quiet_NaN();
             }
+            points.append({it->t_ns, value});
         }
-        if (!any) { mn = -1; mx = 1; }
-        if (qFuzzyCompare(mn, mx)) { mn -= 1.0; mx += 1.0; }
-        if (yLog_) {
-            // Clamp to positive range for log
-            const double eps = 1e-12;
-            mn = qMax(mn, eps);
-            mx = qMax(mx, mn * 10.0);
+    }
+    double yMin = yMin_, yMax = yMax_;
+    if ((fitY_ || yAutoExpand_ || yAutoShrink_) && mn <= mx) {
+        if (qFuzzyCompare(mn, mx)) {
+            if (yLog_) { mn /= 10; mx *= 10; }
+            else { mn -= 1; mx += 1; }
+        }
+        if (fitY_ && !yLog_) {
+            const auto padding = (mx - mn) * 0.05;
+            mn -= padding;
+            mx += padding;
         }
         // Expand: allow outward growth only (min can decrease, max can increase)
-        if (yAutoExpand_) {
+        if (fitY_) {
+            yMin = mn;
+            yMax = mx;
+        } else if (yAutoExpand_) {
             yMin = qMin(yMin_, mn);
             yMax = qMax(yMax_, mx);
         } else {
@@ -402,24 +496,27 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
             yMax = yMax_;
         }
         // Shrink: allow inward tightening only (min can increase, max can decrease)
-        if (yAutoShrink_) {
+        if (yLog_ && yMin <= 0) yMin = mn;
+        if (yAutoShrink_ && mn < yMax && mx > yMin) {
             yMin = qMax(yMin, mn);
             yMax = qMin(yMax, mx);
         }
         // Notify listeners if changed
-        if (!qFuzzyCompare(lastAutoYMin_, yMin) || !qFuzzyCompare(lastAutoYMax_, yMax)) {
+        if (fitY_ || !qFuzzyCompare(lastAutoYMin_, yMin) || !qFuzzyCompare(lastAutoYMax_, yMax)) {
             lastAutoYMin_ = yMin; lastAutoYMax_ = yMax;
             emit yAutoRangeUpdated(yMin, yMax);
         }
     }
+    fitY_ = false;
+    // A manual edit can temporarily leave equal or reversed limits.
+    if (yLog_ && yMin <= 0) yMin = yMax > 0 ? yMax / 100 : 0.01;
+    if (!(yMax > yMin)) yMax = yLog_ ? yMin * 10 : yMin + 1;
     // Persist last used range (used as baseline when toggling expand/shrink)
     yMin_ = yMin;
     yMax_ = yMax;
 
     // Prepare tick counts (auto or fixed)
-    const int autoXTicks = qBound(2, int(plotRect.width() / 120), 10);
     const int autoYTicks = qBound(2, int(plotRect.height() / 60), 8);
-    const int nXTicks = (tickCountX_ > 0 ? tickCountX_ : autoXTicks);
     const int nYTicks = (tickCountY_ > 0 ? tickCountY_ : autoYTicks);
 
     // Y mapping function depends on computed yMin/yMax and log
@@ -464,13 +561,11 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
         maxYLabelW = qMax(maxYLabelW, double(fm.horizontalAdvance(lbl)));
     }
     // Space for vertical Y unit label (rotated). Horizontal thickness roughly font height
-    int yUnitBandW = yUnitLabel_.isEmpty() ? 0 : (fm.height() + 4);
+    int yUnitBandW = titles_[Qt::YAxis].isEmpty() ? 0 : (fm.height() + 4);
     int leftMargin = int(yUnitBandW + 8 + maxYLabelW + 6 + tickMarkLen + 2);
 
     // Build X tick step and labels using actual tick times aligned to global epoch.
     // Label text width must be computed from real values, not window fractions, to avoid clipping.
-    QString unit = xUnitLabel_.isEmpty() ? (qFuzzyCompare(xUnitToSeconds_, 1.0) ? "s" : (qFuzzyCompare(xUnitToSeconds_, 1e-3) ? "ms" : "ns")) : xUnitLabel_;
-
     auto niceStep = [&](double target) {
         double pow10 = qPow(10.0, qFloor(qLn(target)/qLn(10.0)));
         double base = target / pow10;
@@ -567,8 +662,12 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
     }
 
     // Draw each signal with a continuous polyline connecting consecutive visible samples (after transform)
-    for (const auto& id : enabledIds_) {
-        auto samples = registry_->getSamples(id);
+    p.save();
+    p.setClipRect(plotRect);
+    p.setRenderHint(QPainter::Antialiasing);
+    for (qsizetype iSeries = 0; iSeries < series.size(); ++iSeries) {
+        const auto &id = enabledIds_.at(iSeries);
+        const auto &samples = series.at(iSeries);
         Qt::PenStyle style = styleById_.value(id, Qt::SolidLine);
 
         // final min/max computed for drawing
@@ -586,12 +685,10 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
         p.setPen(pen);
         QPointF prev;
         bool havePrev = false;
-        for (int i = 0; i < samples.size(); ++i) {
-            const auto& s = samples[i];
-            if (s.t_ns < start_ns) continue;
+        for (const auto &s : samples) {
+            if (!qIsFinite(s.value)) { havePrev = false; continue; }
             const qreal x = mapX(s.t_ns);
-            double yv; if (!transformValue(id, s.value, yv)) { havePrev = false; continue; }
-            const qreal y = mapY(yv);
+            const qreal y = mapY(s.value);
             if (style == Qt::DotLine) {
                 // Draw scatter points instead of lines
                 int scatterStyle = scatterStyleById_.value(id, 0); // 0=circle, 1=square, 2=triangle, 3=cross, 4=plus
@@ -642,12 +739,16 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
         }
     }
 
+    p.restore();
     // X-axis and Y-axis units labels (use contrasting axisColor)
     p.setPen(axisColor);
     qreal xTitleTop = plotRect.bottom() + tickMarkLen + 2 + xTickBandH + 2;
-    const QString xTitle = (xTitle_.isEmpty() ? QString("Time (%1)").arg(unit) : xTitle_);
-    p.drawText(QRectF(plotRect.left(), xTitleTop, plotRect.width(), xAxisTitleH+2), Qt::AlignCenter, xTitle);
-    if (!yUnitLabel_.isEmpty()) {
+    // Empty titles remain editable from the tick bands without reserving a blank Y title.
+    titleTargets_[Qt::XAxis].addRect(QRectF(plotRect.left(), plotRect.bottom() - 4,
+                                             plotRect.width(), height() - plotRect.bottom() + 4));
+    titleTargets_[Qt::YAxis].addRect(QRectF(0, plotRect.top(), plotRect.left() + 4, plotRect.height()));
+    p.drawText(QRectF(plotRect.left(), xTitleTop, plotRect.width(), xAxisTitleH+2), Qt::AlignCenter, titles_[Qt::XAxis]);
+    if (!titles_[Qt::YAxis].isEmpty()) {
         // Draw vertical Y unit label centered along Y axis, text top-to-bottom (rotated -90)
         QRectF yBand(plotRect.left() - (tickMarkLen + 2 + maxYLabelW + 8 + yUnitBandW), plotRect.top(), yUnitBandW, plotRect.height());
         p.save();
@@ -655,7 +756,7 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
         p.translate(c);
         p.rotate(-90);
         QRectF r(-yBand.height()/2.0, -yBand.width()/2.0, yBand.height(), yBand.width());
-        p.drawText(r, Qt::AlignCenter, yUnitLabel_);
+        p.drawText(r, Qt::AlignCenter, titles_[Qt::YAxis]);
         p.restore();
     }
 
@@ -705,12 +806,15 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
     }
 
     // Legend
-    if (showLegend_) {
-        // Transparent legend: no background box, only sample line and text
-        QRect lr = legendRect(plotRect);
+    QStringList legendLabels;
+    drawnLegend_ = showLegend_ ? legendRect(plotRect, fm, legendLabels) : QRect();
+    if (!drawnLegend_.isEmpty()) {
+        const auto &lr = drawnLegend_;
+        p.save();
+        p.setClipRect(lr);
         p.setPen(axisColor);
-        int y = lr.top() + 14;
-        for (int i = 0; i < enabledIds_.size(); ++i) {
+        int y = lr.top() + fm.ascent() + 3;
+        for (int i = 0; i < legendLabels.size(); ++i) {
             const QString& id = enabledIds_[i];
             // If this signal is scatter mode, draw a representative marker in the legend
             Qt::PenStyle st = styleById_.value(id, Qt::SolidLine);
@@ -752,9 +856,6 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
                 default:
                     p.drawEllipse(QPointF(cx, cy), pointSize, pointSize);
                 }
-                // Draw label text to the right
-                p.setPen(axisColor);
-                p.drawText(lr.left()+34, y, legendTextFor(id));
             } else {
                 QPen pen(pickColorFor(id), widthById_.value(id, 2), styleById_.value(id, Qt::SolidLine));
                 // Ensure legend line reflects any custom dash pattern used for the signal
@@ -765,42 +866,52 @@ void PlotCanvas::paintEvent(QPaintEvent* ev) {
                 }
                 p.setPen(pen);
                 p.drawLine(lr.left()+8, y-4, lr.left()+28, y-4);
-                p.setPen(axisColor);
-                p.drawText(lr.left()+34, y, legendTextFor(id));
             }
-            y += 18;
-            if (y >= lr.bottom()) break;
+            p.setPen(axisColor);
+            p.drawText(lr.left() + 34, y, legendLabels.at(i));
+            y += fm.height();
         }
+        p.restore();
     }
 }
 
-QRect PlotCanvas::legendRect(const QRectF& plotRect) const {
-    // Dynamic size based on content so the invisible box fits tightly
-    QFontMetrics fm = fontMetrics();
-    int maxTextW = 0;
-    const int maxRows = qMin(enabledIds_.size(), 10);
-    for (int i = 0; i < maxRows; ++i) {
-        const QString& id = enabledIds_[i];
-        const QString name = legendTextFor(id);
-        maxTextW = qMax(maxTextW, fm.horizontalAdvance(name));
+QRect PlotCanvas::legendRect(const QRectF &plotRect, const QFontMetrics &fm, QStringList &labels) const {
+    // Constrain the size first. Otherwise a long label or a short window
+    // makes the upper position bound smaller than the lower bound.
+    const QRect area = plotRect.toAlignedRect().adjusted(5, 5, -5, -5);
+    const int rows = qMin(qMin(int(enabledIds_.size()), 10), (area.height() - 6) / fm.height());
+    if (rows <= 0 || area.width() <= 40) return {};
+    // Measure and draw the same snapshot. Only elide against the available
+    // plot width, never against a rounded measurement of the label itself.
+    constexpr int padding = 40; // line sample, gap and right inset
+    const int available = area.width() - padding;
+    int width = 0;
+    for (int i = 0; i < rows; ++i) {
+        auto text = legendTextFor(enabledIds_.at(i));
+        const int required = fm.horizontalAdvance(text) + 2;
+        if (required > available) text = fm.elidedText(text, Qt::ElideMiddle, available);
+        labels.append(text);
+        width = qMax(width, required);
     }
-    const int textLeft = 34;    // sample line + gap before text
-    const int rightPad = 6;     // small padding on the right
-    int w = textLeft + maxTextW + rightPad;
-    int h = 18 * maxRows + 6;
-    QPoint tl = legendTopLeft_;
-    if (tl.x() < 0 || tl.y() < 0) {
-        tl = QPoint(int(plotRect.right()) - w - 10, int(plotRect.top()) + 8);
+    const QSize size(qMin(area.width(), width + padding), rows * fm.height() + 6);
+    const int maxX = area.right() - size.width() + 1;
+    const int maxY = area.bottom() - size.height() + 1;
+    const QPoint pos = legendTopLeft_.value_or(QPoint(maxX, area.top()));
+    return QRect(QPoint(qBound(area.left(), pos.x(), maxX), qBound(area.top(), pos.y(), maxY)), size);
+}
+
+void PlotCanvas::mouseDoubleClickEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::LeftButton) {
+        for (const auto axis : {Qt::XAxis, Qt::YAxis, Qt::ZAxis}) {
+            if (titleTargets_[axis].contains(event->position())) {
+                emit editAxisTitle(axis, event->pos());
+                event->accept();
+                return;
+            }
+        }
     }
-    // Clamp to plotRect bounds
-    int minX = int(plotRect.left()) + 5;
-    int minY = int(plotRect.top()) + 5;
-    int maxX = int(plotRect.right()) - w - 5;
-    int maxY = int(plotRect.bottom()) - h - 5;
-    tl.setX(qBound(minX, tl.x(), maxX));
-    tl.setY(qBound(minY, tl.y(), maxY));
-    legendTopLeft_ = tl; // persist clamped
-    return QRect(tl, QSize(w, h));
+    QWidget::mouseDoubleClickEvent(event);
 }
 
 void PlotCanvas::mousePressEvent(QMouseEvent* ev) {
@@ -848,12 +959,9 @@ void PlotCanvas::mousePressEvent(QMouseEvent* ev) {
     } else {
         // Handle 2D legend dragging
         if (!showLegend_) return QWidget::mousePressEvent(ev);
-        // Use plot area bounds for consistent hit test
-        QRectF plotRect = rect().adjusted(40, 10, -10, -25);
-        QRect lr = legendRect(plotRect);
-        if (lr.contains(ev->pos())) {
+        if (drawnLegend_.contains(ev->pos())) {
             draggingLegend_ = true;
-            dragOffset_ = ev->pos() - lr.topLeft();
+            dragOffset_ = ev->pos() - drawnLegend_.topLeft();
             ev->accept();
             return;
         }
@@ -1034,13 +1142,11 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
     const int yiq = ((baseBg.red()*299) + (baseBg.green()*587) + (baseBg.blue()*114)) / 1000;
     const QColor axisColor = (yiq < 128) ? QColor(220,220,220) : QColor(60,60,60);
 
+    p.setRenderHint(QPainter::Antialiasing);
     // Set up 3D projection matrices
     const float centerX = rect.width() / 2.0f;
     const float centerY = rect.height() / 2.0f;
     const float scale = qMin(rect.width(), rect.height()) / 10.0f; // Scale to fit in view
-
-    // Use quaternion orientation for rotation to avoid gimbal lock
-    cameraOrientation_.normalize();
 
     struct Axis {
         double& low;
@@ -1076,14 +1182,12 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
                    {zMin_, zMax_, zLog_, zAutoExpand_, zAutoShrink_}};
     QVector<QVector<GroupSample>> histories(groups3D_.size());
     const GroupSample *target = nullptr;
-    bool hasData = false;
     for (qsizetype i = 0; i < groups3D_.size(); ++i) {
         const auto& group = groups3D_.at(i);
         if (!group.enabled) continue;
         auto& history = histories[i];
         history = groupSamples(group);
         if (history.isEmpty()) continue;
-        hasData = true;
         if (!followGroup_.isEmpty() && group.name == followGroup_) target = &history.constLast();
         for (const auto& sample : history) {
             for (int j = 0; j < 3; ++j) {
@@ -1110,7 +1214,7 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
     auto rotate = [&](const QVector3D& v) {
         return cameraOrientation_.rotatedVector(normalize(v) - pivot);
     };
-    if (fitPending_ && hasData && scale > 0) {
+    if (fitPending_ && scale > 0) {
         float distance = 0.1f;
         for (int mask = 0; mask < 8; ++mask) {
             const auto r = rotate({float(mask & 1 ? maxX : minX), float(mask & 2 ? maxY : minY),
@@ -1259,7 +1363,7 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
             }
         }
         auto attitude = [&](const QString& id, double& value) {
-            const auto samples = registry_->getSamples(id);
+            const auto samples = samplesFor(id);
             auto it = std::upper_bound(samples.cbegin(), samples.cend(), aligned.last().t_ns,
                                        [](qint64 t, const PlotSignalSample& s) { return t < s.t_ns; });
             return it != samples.cbegin() && transformValue(id, (it - 1)->value, value);
@@ -1472,8 +1576,13 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
     const auto yTicks = ticksFor(axes[1], tickCountY_, py);
     const auto zTicks = ticksFor(axes[2], tickCountZ_, pz);
     auto drawAxisTicks = [&](const QVector<double>& tickVals, const QVector3D& anchorOffset,
-                             const QPointF& pAxisStart, const QPointF& pAxisEnd, const QString& axisName,
-                             const QString& userLabel, bool sciFlag) {
+                             const QPointF& pAxisStart, const QPointF& pAxisEnd, Qt::Axis axis, bool sciFlag) {
+        const QString axisName = QStringLiteral("XYZ").at(axis);
+        const auto &userLabel = titles_[axis];
+        auto &target = titleTargets_[axis];
+        const int radius = p.fontMetrics().height();
+        target.setFillRule(Qt::WindingFill);
+        target.addEllipse(pAxisEnd, radius, radius);
         const QPointF axisDirScreen = pAxisEnd - pAxisStart;
         const double axisPixelLen = std::hypot(axisDirScreen.x(), axisDirScreen.y());
         const double step = tickVals.size() > 1 ? tickVals[1] - tickVals[0] : 1;
@@ -1486,10 +1595,9 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
             QPointF tp = projectWorldAxis(w);
             tickPts.append(tp);
         }
-        if (tickPts.isEmpty()) return;
-    if (axisPixelLen < 1e-6) return; // axis projects to ~0 pixels: avoid divide-by-zero and skip ticks
-    QPointF dirN = axisDirScreen / axisPixelLen;
-    QPointF perp(-dirN.y(), dirN.x());
+        if (axisPixelLen < 1e-6) return;
+        QPointF dirN = axisDirScreen / axisPixelLen;
+        QPointF perp(-dirN.y(), dirN.x());
         const double tickLen = qMin(10.0, axisPixelLen * 0.02);
         p.setPen(QPen(axisColor, 1));
         QFontMetrics fm = p.fontMetrics();
@@ -1534,7 +1642,7 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
         // Position label along axis direction, offset further beyond endpoint
         double labelOffset = fmBold.horizontalAdvance(axisName) * 0.5 + 25; // Half label width + increased spacing
         QPointF labelPos = pAxisEnd + dirN * labelOffset;
-        // Center the text at this position
+        target.addEllipse(labelPos, radius, radius);
         p.drawText(labelPos - QPointF(fmBold.horizontalAdvance(axisName) * 0.5, -fmBold.height() * 0.3), axisName);
         p.restore(); // Restore font to normal
         
@@ -1564,7 +1672,10 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
             p.translate(userLabelPos);
             p.rotate(angle);
             // Draw centered at origin after rotation
-            p.drawText(QPointF(-fmUser.horizontalAdvance(userLabel) * 0.5, fmUser.height() * 0.3), userLabel);
+            const QPointF baseline(-fmUser.horizontalAdvance(userLabel) * 0.5, fmUser.height() * 0.3);
+            const QRectF bounds = QRectF(fmUser.boundingRect(userLabel)).translated(baseline).adjusted(-5, -5, 5, 5);
+            target.addPolygon(p.worldTransform().map(QPolygonF(bounds)));
+            p.drawText(baseline, userLabel);
             p.restore();
         }
     };
@@ -1615,10 +1726,9 @@ void PlotCanvas::render3D(QPainter& p, const QRect& rect) {
         }
     }
     
-    // xTitle_, yUnitLabel_, zUnitLabel_ are user-defined axis labels
-    drawAxisTicks(xTicks, anchor, p0, px, "X", xTitle_, sciX_);
-    drawAxisTicks(yTicks, anchor, p0, py, "Y", yUnitLabel_, sciY_);
-    drawAxisTicks(zTicks, anchor, p0, pz, "Z", zUnitLabel_, sciZ_);
+    drawAxisTicks(xTicks, anchor, p0, px, Qt::XAxis, sciX_);
+    drawAxisTicks(yTicks, anchor, p0, py, Qt::YAxis, sciY_);
+    drawAxisTicks(zTicks, anchor, p0, pz, Qt::ZAxis, sciZ_);
 
     // Draw small inertial axes frame in the bottom right corner if enabled
     if (showCornerAxes_)

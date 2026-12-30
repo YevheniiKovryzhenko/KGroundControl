@@ -316,9 +316,9 @@ public:
  * settings objects used throughout the project.
  * Defines save/load and print functionality.
  */
-class mocap_relay_settings : public QObject
+class mocap_relay_settings
 {
-    Q_OBJECT
+    Q_GADGET
 public:
     enum mocap_relay_msg_opt
     {
@@ -327,40 +327,18 @@ public:
     };
     Q_ENUM(mocap_relay_msg_opt);
 
-    explicit mocap_relay_settings(QObject *parent = nullptr);
-    explicit mocap_relay_settings(mocap_relay_settings &other);
-    ~mocap_relay_settings();
-
+    bool enabled = true;
+    bool simulated = false;
     int frameid = -1;
     QString Port_Name = "N/A";
     mocap_relay_msg_opt msg_option = mavlink_vision_position_estimate;
     uint8_t sysid = 0;
     mavlink_enums::mavlink_component_id compid = mavlink_enums::ALL;
     unsigned update_rate_hz = 40; // zero sends on arrival
-    int priority = 0;
+    int priority = QThread::TimeCriticalPriority;
 
-    QString get_QString(void);
-    void printf(void);
-    void save(QSettings &settings);
+    void save(QSettings &settings) const;
     bool load(QSettings &settings);
-
-
-    mocap_relay_settings& operator=(const mocap_relay_settings& other)
-    {
-        // Check for self-assignment
-        if (this != &other) {
-            // Copy data from other to this object
-            this->setParent(other.parent());
-            frameid = other.frameid;
-            Port_Name = QString(other.Port_Name);
-            msg_option = other.msg_option;
-            sysid = other.sysid;
-            compid = other.compid;
-            update_rate_hz = other.update_rate_hz;
-            priority = other.priority;
-        }
-        return *this; // Return a reference to this object
-    }
 };
 
 /*

@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *    Copyright (C) 2025  Yevhenii Kovryzhenko. All rights reserved.
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
  *
  *    This program is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU Affero General Public License as published by
@@ -35,9 +35,21 @@
 #pragma once
 
 #include <QMetaEnum>
+#include <QPointer>
+#include <QSet>
+#include <QSplitter>
+#include <functional>
 #include <QStringList>
 #include <QThread>
 
+class QStackedWidget;
+class QToolButton;
+class QTabBar;
+class QTabWidget;
+class QPainter;
+class QStyleOptionViewItem;
+class QComboBox;
+class QTreeWidget;
 class QListWidget;
 class QPushButton;
 
@@ -79,6 +91,55 @@ QList<T> get_all_vals_list()
 } // namespace enum_helpers
 
 namespace widget_helpers {
+// Shared panel conventions for Designer widgets and runtime views alike.
+class PanelStyle final
+{
+public:
+    static void initializeAppearance();
+    static void bindAppearance(QComboBox *selector);
+    enum class List { Groups, Data, Connections };
+    static void list(QListWidget *view, List kind);
+    static void paintDataRow(QPainter *painter, const QStyleOptionViewItem &option);
+    static void tabs(QTabWidget *pages);
+    enum class Tree { Browser, Inputs, Fields, Embedded };
+    static void tree(QTreeWidget *view, Tree kind);
+    static void tabs(QTabBar *bar);
+};
+
+// A navigation entry owns one docked view. Detaching moves the live widget,
+// so plots, selections and unsaved editor state travel with it.
+class PanelWorkspace final : public QSplitter
+{
+public:
+    enum class Policy { Attached, Unique, Multiple };
+    using Factory = std::function<QWidget *()>;
+
+    explicit PanelWorkspace(QStackedWidget *pages);
+    ~PanelWorkspace() override;
+    void addPanel(const QString &title, Policy policy, Factory create);
+    void addPage(const QString &title, Policy policy, QWidget *page);
+    void start();
+    void closeViews();
+
+private:
+    struct Entry {
+        Policy policy;
+        Factory create;
+        QPointer<QWidget> view;
+        QPointer<QToolButton> detach;
+    };
+    void select(int row);
+    void detachCurrent();
+
+    QListWidget *navigation_;
+    QStackedWidget *pages_;
+    QList<Entry> entries_;
+    QSet<QWidget *> windows_;
+    int previous_ = -1;
+    int current_ = -1;
+    bool closing_ = false;
+};
+
 namespace Priority {
 extern const QStringList keys;
 bool key2value(const QString &key, QThread::Priority &value);

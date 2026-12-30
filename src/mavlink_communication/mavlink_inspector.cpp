@@ -1,5 +1,3 @@
-#include <QSplitter>
-#include <QScrollArea>
 /****************************************************************************
  *
  *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
@@ -34,6 +32,7 @@
  *
  ****************************************************************************/
 
+#include "general/stream_rate.h"
 #include "mavlink_communication/source_selection.h"
 #include "mavlink_communication/mavlink_inspector.h"
 #include "mavlink_communication/parameter_store.h"
@@ -42,6 +41,7 @@
 #include <QStyledItemDelegate>
 #include <QPainter>
 #include <QScrollArea>
+#include <QSplitter>
 #include "mavlink_communication/keybinddialog.h"
 #include "general/widget_helpers.h"
 // Plotting registry for globally tagged signals
@@ -53,7 +53,6 @@
 #include <QDateTime>
 #include <QTimer>
 #include <QCloseEvent>
-#include <cmath>
 #include <algorithm>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -587,9 +586,9 @@ public:
 
     void updateRate(const QVector<qint64> &samples, qint64 now)
     {
-        const double rate = receiveRate(samples, now);
-        if (displayedHz_ == rate) return;
-        displayedHz_ = rate;
+        const double previous = rate_.displayedHz();
+        const double rate = rate_.update(samples, now);
+        if (rate == previous) return;
         setData(Qt::UserRole, QString::number(rate, 'f', 1) + QStringLiteral(" Hz"));
     }
 
@@ -598,12 +597,31 @@ public:
     mavlink_message_t message{};
 
 private:
-    double receiveRate(const QVector<qint64> &samples, qint64 nowMs);
-    qint64 lastArrivalMs_ = -1;
-    double filteredHz_ = 0;
-    double displayedHz_ = 0;
-    qint64 lastDisplayMs_ = -1;
-    qint64 settleUntilMs_ = -1;
+    StreamRate rate_;
+};
+
+// The command group's Maximum policy uses this hint to leave surplus height
+// for reports or the bottom spacer. QScrollArea normally caches and caps it.
+class FlightModeScroll final : public QScrollArea
+{
+public:
+    using QScrollArea::QScrollArea;
+
+    QSize sizeHint() const override
+    {
+        auto size = QScrollArea::sizeHint();
+        if (widget())
+            size.setHeight(qMax(minimumHeight(), widget()->sizeHint().height()));
+        return size;
+    }
+
+protected:
+    bool viewportEvent(QEvent *event) override
+    {
+        if (event->type() == QEvent::LayoutRequest)
+            updateGeometry();
+        return QScrollArea::viewportEvent(event);
+    }
 };
 
 class StreamRow final : public QStyledItemDelegate
@@ -634,49 +652,6 @@ public:
     }
 };
 
-double StreamItem::receiveRate(const QVector<qint64>& samples, qint64 nowMs)
-{
-    const int end = samples.size() - 1;
-    if (end > 0 && samples.last() != lastArrivalMs_) {
-        const qint64 last = samples.last();
-        // Use at least ten intervals for slow streams and up to the full
-        // timestamp buffer for fast streams. Count intervals, not packets.
-        auto rate = [&](int periods, qint64 windowMs) {
-            int first = end - 1;
-            while (first > 0 && (end - first < periods || last - samples[first] < windowMs))
-                --first;
-            const auto elapsed = last - samples[first];
-            return elapsed > 0 ? 1000.0 * (end - first) / elapsed : 0.0;
-        };
-        const double average = rate(10, 1500);
-        const double recent = rate(4, 300);
-        // A sustained step should not have to wait for the longer window.
-        const bool changed = std::abs(recent - average) > 0.30 * average;
-        const double measured = changed ? recent : average;
-        if (measured > 0) {
-            const auto elapsed = last - lastArrivalMs_;
-            const bool reset = lastArrivalMs_ < 0 || elapsed <= 0 || filteredHz_ == 0;
-            // Keep the short time constant through the end of a rate transition.
-            if (std::abs(measured - filteredHz_) > 0.25 * measured)
-                settleUntilMs_ = last + 600;
-            const double tau = last < settleUntilMs_ ? 120.0 : std::max(3000.0, 3000.0 / measured);
-            const double weight = reset ? 1.0 : -std::expm1(-elapsed / tau);
-            filteredHz_ += weight * (measured - filteredHz_);
-            lastArrivalMs_ = last;
-        }
-    }
-    if (filteredHz_ <= 0) return 0;
-    const double overdue = nowMs - lastArrivalMs_ - std::max(800.0, 3000.0 / filteredHz_);
-    const double estimate = overdue > 0 ? filteredHz_ * std::exp(-overdue / 180.0) : filteredHz_;
-    const double delta = std::abs(estimate - displayedHz_);
-    // Hold the last digit through small fluctuations. Large changes and
-    // stopped streams bypass the half-second refresh limit.
-    if (overdue <= 0 && displayedHz_ > 0 && delta < displayedHz_ * 0.15 &&
-        (delta < std::max(0.07, displayedHz_ * 0.01) || nowMs - lastDisplayMs_ < 500))
-        return displayedHz_;
-    lastDisplayMs_ = nowMs;
-    return std::round(estimate * 10.0) / 10.0;
-}
 
 } // namespace
 
@@ -781,8 +756,6 @@ static void fillDetailTree(QTreeWidget* tree, const QVector<QPair<QString, mavli
 
     auto header = [tree, &expanded](QTreeWidgetItem *root) {
         root->setFirstColumnSpanned(true);
-        root->setBackground(0, tree->palette().button());
-        root->setForeground(0, tree->palette().buttonText());
         auto font = tree->font();
         font.setBold(true);
         root->setFont(0, font);
@@ -857,25 +830,27 @@ MavlinkInspector::MavlinkInspector(QWidget *parent)
     , ui(new Ui::MavlinkInspector)
 {
     ui->setupUi(this);
-    setWindowFlags(Qt::Window);
     setWindowIcon(QIcon(":/resources/Images/Logo/KGC_Logo.png"));
     flight_modes_ = new FlightModeControls(ui->vehicle_commands_content);
     widget_helpers::setCommandButtonActive(ui->btn_arm, false);
     widget_helpers::setCommandButtonActive(ui->btn_disarm, false);
-    auto *modeScroll = new QScrollArea(ui->vehicle_commands_content);
+    auto *modeScroll = new FlightModeScroll(ui->vehicle_commands_content);
     modeScroll->setObjectName("flightModesScroll");
     modeScroll->setWidgetResizable(true);
     modeScroll->setFrameShape(QFrame::NoFrame);
     modeScroll->setMinimumHeight(90);
     modeScroll->setWidget(flight_modes_);
-    ui->verticalLayout_5->addWidget(modeScroll, 1);
+    ui->commandControlsLayout->addWidget(modeScroll, 1);
+
     auto *commandReports = ui->commandReportsSplitter;
-    vehicle_reports_ = new VehicleReportsView(commandReports);
+    vehicle_reports_ = new VehicleReportsView;
     commandReports->addWidget(vehicle_reports_);
-    commandReports->setStretchFactor(0, 1); commandReports->setStretchFactor(1, 2);
-    commandReports->setSizes({260, 420});
-    connect(vehicle_reports_->findChild<CollapsibleGroup *>("vehicleReportsGroup"), &CollapsibleGroup::collapsedChanged, commandReports, [commandReports](bool collapsed) {
-        if (!collapsed) commandReports->setSizes({260, 420});
+    commandReports->setStretchFactor(0, 1);
+    commandReports->setStretchFactor(1, 2);
+    auto *reportsGroup = vehicle_reports_->findChild<CollapsibleGroup *>("vehicleReportsGroup");
+    connect(reportsGroup, &CollapsibleGroup::collapsedChanged, commandReports, [commandReports](bool collapsed) {
+        if (!collapsed)
+            commandReports->setSizes({260, 420});
     });
     vehicle_reports_->setLinkNameResolver([this](quint64 id) { return emit connection_name(id); });
     connect(flight_modes_, &FlightModeControls::sendCommand, this,
@@ -899,7 +874,7 @@ MavlinkInspector::MavlinkInspector(QWidget *parent)
             bind_input(false, false);
     });
     ui->streams->setItemDelegate(new StreamRow(ui->streams));
-    ui->streams->setMouseTracking(true);
+    widget_helpers::PanelStyle::list(ui->streams, widget_helpers::PanelStyle::List::Data);
     // Keep controls stationary when the details pane opens and closes.
     ui->splitter_main->setStretchFactor(0, 0);
     ui->splitter_main->setStretchFactor(1, 1);
@@ -908,15 +883,12 @@ MavlinkInspector::MavlinkInspector(QWidget *parent)
     auto *fields = ui->tree_msg_browser;
     fields->hide();
     fields->setIndentation(16);
-    fields->setStyleSheet("QTreeWidget::item { padding: 9px 4px; border-bottom: 1px solid palette(mid); }");
+    widget_helpers::PanelStyle::tree(fields, widget_helpers::PanelStyle::Tree::Fields);
     fields->header()->setStretchLastSection(false);
     fields->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     fields->header()->setSectionResizeMode(1, QHeaderView::Stretch);
     fields->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     connect(ui->streams, &QListWidget::itemSelectionChanged, this, &MavlinkInspector::updateStreams);
-    connect(fields, &QTreeWidget::itemClicked, this, [](QTreeWidgetItem *item, int) {
-        if (item->childCount()) item->setExpanded(!item->isExpanded());
-    });
     mutex = new QMutex;
 
 
@@ -1172,13 +1144,9 @@ void MavlinkInspector::refresh_connection_target()
     }
     const bool available = reachable && have_heartbeat_ && heartbeat_target_ == target &&
         old_heartbeat.autopilot != MAV_AUTOPILOT_INVALID && old_heartbeat.type != MAV_TYPE_GCS;
-    ui->groupBox_vehicle_commands->setVisible(true);
     ui->groupBox_vehicle_commands->setTitle(available ? "Vehicle Commands" : "Vehicle Commands: UNAVAILABLE");
     ui->vehicle_commands_content->setVisible(available);
-    ui->groupBox_vehicle_commands->setMaximumHeight(available ? QWIDGETSIZE_MAX : ui->groupBox_vehicle_commands->sizeHint().height());
     ui->groupBox_vehicle_commands->setEnabled(available);
-    ui->btn_arm->setEnabled(available);
-    ui->btn_disarm->setEnabled(available);
     const QString unavailable = available ? QString() : QStringLiteral("Select an enabled port that has received telemetry from this vehicle/component.");
     ui->btn_arm->setToolTip(unavailable);
     ui->btn_disarm->setToolTip(unavailable);

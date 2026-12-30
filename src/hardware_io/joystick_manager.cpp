@@ -283,7 +283,6 @@ Joystick_manager::Joystick_manager(QWidget *parent)
 {
     ui->setupUi(this);
 
-    setWindowFlags(Qt::Window);
     setWindowIcon(QIcon(":/resources/Images/Logo/KGC_Logo.png"));
     for (auto *splitter : {ui->configurationSplitter, ui->remoteSplitter, ui->outputSplitter})
         splitter->setChildrenCollapsible(false);
@@ -294,22 +293,12 @@ Joystick_manager::Joystick_manager(QWidget *parent)
     ui->outputDetails->hide();
     ui->button_remove->setEnabled(false);
 
-    ui->devices->setSpacing(2);
-    ui->devices->setStyleSheet(
-        "QListWidget::item { padding: 11px 8px; background: palette(button); color: palette(button-text); }"
-        "QListWidget::item:hover:!selected { background: palette(midlight); }"
-        "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }");
+    widget_helpers::PanelStyle::tabs(ui->tabs);
+    widget_helpers::PanelStyle::list(ui->devices, widget_helpers::PanelStyle::List::Groups);
     connect(ui->devices, &QListWidget::currentRowChanged, this, &Joystick_manager::selectDevice);
 
-    ui->inputs->setExpandsOnDoubleClick(false);
+    widget_helpers::PanelStyle::tree(ui->inputs, widget_helpers::PanelStyle::Tree::Inputs);
     ui->inputs->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    ui->inputs->setStyleSheet(
-        "QTreeWidget::item { padding: 0px 6px; }"
-        "QTreeWidget::item:hover:!selected { background: palette(midlight); }"
-        "QTreeWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }");
-    connect(ui->inputs, &QTreeWidget::itemClicked, this, [](QTreeWidgetItem *item) {
-        if (!item->parent()) item->setExpanded(!item->isExpanded());
-    });
     connect(ui->inputs, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
         const bool selected = item && item->parent();
         if (selected) ui->inputPages->setCurrentIndex(item->data(0, Qt::UserRole).toInt());
@@ -319,7 +308,6 @@ Joystick_manager::Joystick_manager(QWidget *parent)
     ui->roles->setBackgroundRole(QPalette::Base);
     ui->roles->setAutoFillBackground(true);
     widget_helpers::installConnectionRows(ui->outputs);
-    ui->outputs->setSpacing(2);
     connect(ui->outputs, &QListWidget::currentRowChanged, this, &Joystick_manager::selectOutput);
     connect(ui->outputs, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
         toggleOutput(ui->outputs->row(item), item->checkState() == Qt::Checked);
@@ -482,10 +470,9 @@ void Joystick_manager::update_joystick_list()
 QTreeWidgetItem *Joystick_manager::addInputGroup(const QString &name, int count)
 {
     auto *group = new QTreeWidgetItem(ui->inputs, {tr("%1 (%2)").arg(name).arg(count)});
+    group->setFlags(Qt::ItemIsEnabled);
     group->setFirstColumnSpanned(true);
     group->setSizeHint(0, QSize(1, fontMetrics().height() + 16));
-    group->setBackground(0, palette().button());
-    group->setForeground(0, palette().buttonText());
     group->setExpanded(true);
     return group;
 }
@@ -1294,6 +1281,7 @@ void Joystick_manager::buildRelayDetailPanel(QFormLayout *form, int relayIdx, re
     // --- Field tree ---
     QTreeWidget *fieldTree = new QTreeWidget(form->parentWidget());
     fieldTree->setHeaderLabels(QStringList{"Field","Role","Value","Plot"});
+    widget_helpers::PanelStyle::tree(fieldTree, widget_helpers::PanelStyle::Tree::Embedded);
     fieldTree->setRootIsDecorated(false);
     fieldTree->setMinimumHeight(6 * fontMetrics().height());
     fieldTree->header()->setStretchLastSection(false);

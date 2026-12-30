@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *    Copyright (C) 2025  Yevhenii Kovryzhenko. All rights reserved.
+ *    Copyright (C) 2026  Yevhenii Kovryzhenko. All rights reserved.
  *
  *    This program is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU Affero General Public License as published by
@@ -32,10 +32,10 @@
  *
  ****************************************************************************/
 
+#include <QDebug>
 #include <optitrack.hpp>
 #include <QThread>
 
-#include <QErrorMessage>
 #include <QByteArray>
 #include <QNetworkDatagram>
 #include <QNetworkInterface>
@@ -249,7 +249,6 @@ bool mocap_optitrack::create_optitrack_data_socket(\
 
     if (!Port->bind(QHostAddress(local_address), local_port, QUdpSocket::ShareAddress))
     {
-        (new QErrorMessage)->showMessage(Port->errorString());
         qDebug() << "[create_optitrack_data_socket] bind failed: " << Port->errorString();
         mutex->unlock();
         return false;
@@ -261,7 +260,6 @@ bool mocap_optitrack::create_optitrack_data_socket(\
     }
     else
     {
-        (new QErrorMessage)->showMessage("[create_optitrack_data_socket] join failed.\n");
         qDebug() << "[create_optitrack_data_socket] joinMulticastGroup returned false";
         Port->close();
         delete Port;

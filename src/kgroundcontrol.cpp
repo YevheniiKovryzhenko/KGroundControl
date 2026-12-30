@@ -43,14 +43,13 @@
 
 #include <QNetworkInterface>
 #include <QStringListModel>
-#include <QErrorMessage>
+#include <QScreen>
 #include <QMessageBox>
 #include <QCloseEvent>
 #include <QStringList>
 #include <QDialog>
 #include <QFontDatabase>
 #include <QSettings>
-#include <QMessageBox>
 #include <QStandardPaths>
 #include <QTime>
 #include <QTimer>
@@ -63,15 +62,8 @@
 #include <QRegularExpression>
 #include <QTextEdit>
 #include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QStyle>
-#include <QBrush>
-#include <QProcess>
-#include <QRegularExpression>
 #include <QGridLayout>
 #include <QCheckBox>
-#include <QLineEdit>
-#include <QLabel>
 #include <QPushButton>
 #include <QProgressBar>
 #include <QFileDialog>
@@ -100,7 +92,6 @@ KGroundControl::KGroundControl(QWidget *parent)
     // Apply plotting buffer duration globally
     PlotSignalRegistry::instance().setBufferDurationSec(settings.plot_buffer_duration_sec);
     log_manager::instance().apply_settings(settings);
-    ui->stackedWidget_main->setCurrentIndex(0);
 
     // Apply loaded font settings
     QFont loadedFont(settings.font_family, settings.font_point_size);
@@ -111,22 +102,8 @@ KGroundControl::KGroundControl(QWidget *parent)
     this->repaint();
     qApp->processEvents();
 
-    // disable experimental features:
-    // ui->btn_joystick->setVisible(false);
-    //
-
     settings_mutex_ = new QMutex;
     mavlink_manager_ = new mavlink_manager(this);
-    connect(ui->btn_parameters, &QPushButton::clicked, this, [this] {
-        auto *window = findChild<ParameterWindow *>();
-        if (!window) {
-            window = new ParameterWindow(connection_manager_, mavlink_manager_, this);
-            connect(this, &KGroundControl::about2close, window, &QWidget::close);
-        }
-        window->showNormal();
-        window->raise();
-        window->activateWindow();
-    });
     mavlink_manager_->update_kgroundcontrol_settings(&settings);
     connect(this, &KGroundControl::settings_updated, mavlink_manager_, &mavlink_manager::update_kgroundcontrol_settings);
     connect(mavlink_manager_, &mavlink_manager::get_kgroundcontrol_settings, this, &KGroundControl::get_settings);
@@ -267,42 +244,6 @@ KGroundControl::KGroundControl(QWidget *parent)
 
     // connect(connection_manager_, &connection_manager::port_added, this, &KGroundControl::port_added_externally);
 
-    // Auto-create MOCAP manager if it was open on last run
-    {
-        QSettings s; s.beginGroup("mocap_manager");
-        const bool reopen = s.value("connection/was_open", false).toBool();
-        const bool wasVisible = s.value("window/visible", false).toBool();
-        s.endGroup();
-        if (reopen || wasVisible) {
-            mocap_manager_ = new mocap_manager();
-            connect(this, &KGroundControl::about2close, mocap_manager_, &mocap_manager::close);
-            connect(this, &KGroundControl::close_mocap, mocap_manager_, &mocap_manager::close);
-
-            connect(connection_manager_, &connection_manager::port_renamed, mocap_manager_,
-                    [manager = mocap_manager_](quint64, const QString &oldName, const QString &newName) {
-                        manager->rename_port(oldName, newName);
-                    });
-
-            connect(mocap_manager_, &mocap_manager::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
-            connect(mocap_manager_, &mocap_manager::get_port_pointer, connection_manager_, &connection_manager::get_port, Qt::DirectConnection);
-
-
-            connect(mavlink_manager_, &mavlink_manager::sysid_list_changed, mocap_manager_, &mocap_manager::update_relay_sysid_list, Qt::QueuedConnection);
-            connect(mocap_manager_, &mocap_manager::preferred_target, mavlink_manager_, &mavlink_manager::latest_target);
-            connect(mocap_manager_, &mocap_manager::get_sysids, mavlink_manager_, &mavlink_manager::get_sysids, Qt::DirectConnection);
-
-            connect(mavlink_manager_, &mavlink_manager::compid_list_changed, mocap_manager_, &mocap_manager::update_relay_compids, Qt::QueuedConnection);
-            connect(mocap_manager_, &mocap_manager::get_compids, mavlink_manager_, &mavlink_manager::get_compids, Qt::DirectConnection);
-
-            connect(mocap_manager_, &mocap_manager::closed, this, &KGroundControl::mocap_closed);
-            connect(mocap_manager_, &mocap_manager::windowHidden, this, &KGroundControl::mocap_window_hidden);
-
-            if (mocap_manager_->isVisible()) {
-                ui->btn_mocap->setVisible(false);
-            }
-        }
-    }
-
     // New connection defaults
     // Start of Serial submenu configuration:
     QStringList def_baudrates = {\
@@ -401,11 +342,13 @@ KGroundControl::KGroundControl(QWidget *parent)
 
     }
     
-    if (mocap_manager_) {
-        connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_,
-                &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
-        mocap_manager_->update_relay_port_list(connection_manager_->get_names());
-    }
+    // Restore background sources only after the output ports are available.
+    if (qsettings.value("mocap_manager/connection/was_open").toBool() ||
+        qsettings.value("mocap_manager/fake/enabled").toBool() ||
+        qsettings.value("mocap_manager/relay/count").toInt() > 0)
+        mocapService_ = new MocapService(connection_manager_, this);
+    setMinimumSize(760, 440);
+    setupWorkspace();
 
     // Auto-check for updates on startup (silent, non-intrusive)
     // Only if user has enabled this in settings
@@ -431,6 +374,8 @@ KGroundControl::KGroundControl(QWidget *parent)
 
 KGroundControl::~KGroundControl()
 {
+    workspace_->closeViews();
+    delete mocapService_;
     // Clean up remote_control_manager_ (shutdown handled internally)
     if (remote_control_manager_) {
         delete remote_control_manager_;
@@ -444,11 +389,6 @@ KGroundControl::~KGroundControl()
     if (settings_mutex_) delete settings_mutex_;
 }
 
-// void KGroundControl::port_added_externally(QString port_name)
-// {
-//     ui->list_connections->addItem(port_name);
-// }
-
 void KGroundControl::load_settings(void)
 {
     QCoreApplication::setOrganizationName("YevheniiKovryzhenko");
@@ -459,11 +399,10 @@ void KGroundControl::load_settings(void)
     // QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, a.applicationDirPath());
 
     QSettings qsettings;
-    qsettings.beginGroup("MainWindow");
-    const auto geometry = qsettings.value("geometry", QByteArray()).toByteArray();
-    if (geometry.isEmpty()) setGeometry(200, 200, 550, 580);
-    else restoreGeometry(geometry);
-    qsettings.endGroup();
+    // The old launcher geometry is too small for a manager and its navigation.
+    const auto geometry = qsettings.value("MainWindow/workspaceGeometry").toByteArray();
+    if (geometry.isEmpty() || !restoreGeometry(geometry))
+        resize(QSize(1380, 760).boundedTo(screen()->availableGeometry().size() * 0.94));
 
     settings.load(qsettings);
     populateSettings();
@@ -483,7 +422,7 @@ void KGroundControl::save_settings(void)
     else
     {
         qsettings.beginGroup("MainWindow");
-        qsettings.setValue("geometry", saveGeometry());
+        qsettings.setValue("workspaceGeometry", saveGeometry());
         qsettings.endGroup();
 
         settings.save(qsettings);
@@ -493,7 +432,20 @@ void KGroundControl::save_settings(void)
 
 void KGroundControl::closeEvent(QCloseEvent *event)
 {
+    if (shuttingDown_) {
+        event->accept();
+        return;
+    }
+    if (QMessageBox::question(this, tr("Quit KGroundControl?"),
+                              tr("Quitting closes all windows and stops all connections, relays and logging."),
+                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) {
+        event->ignore();
+        return;
+    }
+    shuttingDown_ = true;
     emit about2close();
+    workspace_->closeViews();
+    mocap_manager_ = nullptr;
 
     // save current state of the app:
     save_settings();
@@ -520,18 +472,9 @@ void KGroundControl::closeEvent(QCloseEvent *event)
         remote_control_manager_ = nullptr;
     }
 
-    // Destroy mocap manager now, while all Qt infrastructure is still intact.
-    // mocap_manager_ has no parent and would otherwise survive until ~QApplication(),
-    // by which time KGroundControl's children (mavlink_manager_, connection_manager_)
-    // are already gone.  Their destructors can emit queued signals into mocap_manager_'s
-    // event queue; flushing those events after Qt's type system has partially torn down
-    // produces "Trying to construct an instance of an invalid type" warnings.
-    // Deleting it here also stops its relay/inspector threads and disconnects their
-    // write_to_port signals before the ports are closed below.
-    if (mocap_manager_) {
-        delete mocap_manager_;
-        mocap_manager_ = nullptr;
-    }
+    // Drain motion capture producers before tearing down their output ports.
+    delete mocapService_;
+    mocapService_ = nullptr;
 
     //close all other active ports:
     connection_manager_->remove_all(false);
@@ -556,18 +499,12 @@ void KGroundControl::closeEvent(QCloseEvent *event)
 }
 
 
-void KGroundControl::on_btn_goto_comms_clicked()
-{
-    ui->stackedWidget_main->setCurrentWidget(ui->page_communcation_pannel);
-    on_list_connections_itemSelectionChanged();
-}
-
 void KGroundControl::set_connection_editor(bool editing)
 {
     // Hide the previous actions first so the combined toolbars never
     // increase the main window's minimum width during the page change.
-    const QList<QWidget *> browseActions{ui->btn_add_comm, ui->btn_remove_comm, ui->btn_c2t_go_back_comms};
-    const QList<QWidget *> editActions{ui->editorTitle, ui->btn_c2t_go_back, ui->btn_c2t_confirm};
+    const QList<QWidget *> browseActions{ui->btn_add_comm, ui->btn_remove_comm};
+    const QList<QWidget *> editActions{ui->editorTitle, ui->cancelConnection, ui->btn_c2t_confirm};
     for (auto *widget : editing ? browseActions : editActions) widget->hide();
     for (auto *widget : editing ? editActions : browseActions) widget->show();
     if (editing) ui->connectionPages->setCurrentWidget(ui->page_add_connection);
@@ -590,7 +527,7 @@ void KGroundControl::set_connection_editor(bool editing)
     }
 }
 
-void KGroundControl::on_btn_c2t_go_back_clicked()
+void KGroundControl::on_cancelConnection_clicked()
 {
     set_connection_editor(false);
 }
@@ -611,7 +548,7 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
             local.protocol() != QAbstractSocket::IPv4Protocol ||
             !remoteOk || !localOk || remotePort < 1 || remotePort > 65535 ||
             localPort < 1 || localPort > 65535) {
-            QMessageBox::warning(this, "UDP settings", "Enter valid IPv4 addresses and ports between 1 and 65535.");
+            QMessageBox::warning(ui->connectionsPage, "UDP settings", "Enter valid IPv4 addresses and ports between 1 and 65535.");
             return;
         }
     }
@@ -620,7 +557,7 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
     QString new_port_name = ui->txt_port_name->text().trimmed();
     if (new_port_name.isEmpty() || new_port_name.contains('/') || new_port_name.contains('\\') ||
         (connection_manager_->port_id(new_port_name) && connection_manager_->port_id(new_port_name) != editing_connection_id_)) {
-        QMessageBox::warning(this, "Connection", "Enter a unique connection name without slashes.");
+        QMessageBox::warning(ui->connectionsPage, "Connection", "Enter a unique connection name without slashes.");
         return;
     }
     if (ui->btn_c2t_serial->isChecked() == 0) type_ = UDP;
@@ -684,7 +621,7 @@ void KGroundControl::on_btn_c2t_confirm_clicked()
     }
 
     if (editing_connection_id_ && !connection_manager_->rename(editing_connection_id_, new_port_name)) {
-        QMessageBox::warning(this, "Connection", "Could not save the connection name.");
+        QMessageBox::warning(ui->connectionsPage, "Connection", "Could not save the connection name.");
         return;
     }
     set_connection_editor(false);
@@ -762,12 +699,6 @@ void KGroundControl::on_btn_local_update_clicked()
 }
 
 
-void KGroundControl::on_btn_c2t_go_back_comms_clicked()
-{
-    ui->stackedWidget_main->setCurrentIndex(0);
-}
-
-
 void KGroundControl::on_btn_add_comm_clicked()
 {
     on_btn_host_update_clicked();
@@ -775,7 +706,7 @@ void KGroundControl::on_btn_add_comm_clicked()
     on_btn_uart_update_clicked();
     ui->editorTitle->setText(tr("New connection"));
     editing_connection_id_ = 0;
-    for (auto *button : findChildren<QPushButton *>())
+    for (auto *button : ui->connectionsPage->findChildren<QPushButton *>())
         if (button->property("udpPreset").toBool()) button->setEnabled(true);
     ui->txt_port_name->setEnabled(true);
     ui->btn_c2t_serial->setEnabled(true);
@@ -799,40 +730,33 @@ void KGroundControl::on_btn_remove_comm_clicked()
 }
 
 
-void KGroundControl::on_btn_mavlink_inspector_clicked()
+MavlinkInspector *KGroundControl::createInspector()
 {
+    auto *inspector = new MavlinkInspector;
+    inspector->set_report_store(mavlink_manager_->report_store());
+    connect(mavlink_manager_, &mavlink_manager::updated, inspector, &MavlinkInspector::process_new_msg, Qt::DirectConnection);
 
-    MavlinkInspector* mavlink_inpector_ = new MavlinkInspector(); //don't set parent so the window can be below the main one
-    mavlink_inpector_->set_report_store(mavlink_manager_->report_store());
-    mavlink_inpector_->setAttribute(Qt::WidgetAttribute::WA_DeleteOnClose, true); //this will do cleanup automatically on closure of its window
-    connect(this, &KGroundControl::about2close, mavlink_inpector_, &MavlinkInspector::close, Qt::DirectConnection);
-    mavlink_inpector_->show();
+    connect(inspector, &MavlinkInspector::request_get_msg, mavlink_manager_, &mavlink_manager::get_msg, Qt::DirectConnection);
+    connect(inspector, &MavlinkInspector::request_debug_arrays, mavlink_manager_, &mavlink_manager::get_debug_arrays, Qt::DirectConnection);
+    connect(inspector, &MavlinkInspector::clear_mav_manager, mavlink_manager_, &mavlink_manager::clear);
+    connect(inspector, &MavlinkInspector::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
+    connect(inspector, &MavlinkInspector::target_available, connection_manager_, &connection_manager::can_command);
+    connect(inspector, &MavlinkInspector::connection_id, connection_manager_, &connection_manager::port_id);
+    connect(inspector, &MavlinkInspector::connection_name, connection_manager_, &connection_manager::port_name);
+    connect(inspector, &MavlinkInspector::send_mode_command, mavlink_manager_, &mavlink_manager::send_mode_command);
+    connect(mavlink_manager_, &mavlink_manager::source_message, inspector, &MavlinkInspector::observe_source_message);
+    connect(mavlink_manager_, &mavlink_manager::source_endpoints_changed, inspector, &MavlinkInspector::refresh_connection_target);
+    connect(inspector, &MavlinkInspector::toggle_arm_state, mavlink_manager_, &mavlink_manager::toggle_arm_state);
 
-    connect(mavlink_manager_, &mavlink_manager::updated, mavlink_inpector_, &MavlinkInspector::process_new_msg, Qt::DirectConnection);
-    //connect(mavlink_manager_, &mavlink_manager::updated, mavlink_inpector_, &MavlinkInspector::create_new_slot_btn_display, Qt::QueuedConnection);
-
-    connect(mavlink_inpector_, &MavlinkInspector::request_get_msg, mavlink_manager_, &mavlink_manager::get_msg, Qt::DirectConnection);
-    connect(mavlink_inpector_, &MavlinkInspector::request_debug_arrays, mavlink_manager_, &mavlink_manager::get_debug_arrays, Qt::DirectConnection);
-    connect(mavlink_inpector_, &MavlinkInspector::clear_mav_manager, mavlink_manager_, &mavlink_manager::clear);
-    connect(mavlink_inpector_, &MavlinkInspector::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
-    connect(mavlink_inpector_, &MavlinkInspector::target_available, connection_manager_, &connection_manager::can_command);
-    connect(mavlink_inpector_, &MavlinkInspector::connection_id, connection_manager_, &connection_manager::port_id);
-    connect(mavlink_inpector_, &MavlinkInspector::connection_name, connection_manager_, &connection_manager::port_name);
-    connect(mavlink_inpector_, &MavlinkInspector::send_mode_command, mavlink_manager_, &mavlink_manager::send_mode_command);
-    connect(mavlink_manager_, &mavlink_manager::source_message, mavlink_inpector_, &MavlinkInspector::observe_source_message);
-    connect(mavlink_manager_, &mavlink_manager::source_endpoints_changed, mavlink_inpector_, &MavlinkInspector::refresh_connection_target);
-    connect(mavlink_inpector_, &MavlinkInspector::toggle_arm_state, mavlink_manager_, &mavlink_manager::toggle_arm_state);
-    //connect(mavlink_inpector_, &MavlinkInspector::get_heartbeat, mavlink_manager_, &mavlink_manager::get_heartbeat, Qt::DirectConnection);
-
-    connect(connection_manager_, &connection_manager::port_names_updated, mavlink_inpector_, &MavlinkInspector::refresh_connection_target);
-    connect(mavlink_manager_, &mavlink_manager::sysid_list_changed, mavlink_inpector_, &MavlinkInspector::refresh_sources);
-    connect(mavlink_manager_, &mavlink_manager::compid_list_changed, mavlink_inpector_, &MavlinkInspector::refresh_sources);
-    connect(mavlink_inpector_, &MavlinkInspector::preferred_target, mavlink_manager_, &mavlink_manager::latest_target);
-    connect(mavlink_inpector_, &MavlinkInspector::get_sysids, mavlink_manager_, &mavlink_manager::get_sysids);
-    connect(mavlink_inpector_, &MavlinkInspector::get_compids, mavlink_manager_, &mavlink_manager::get_compids);
-    connect(mavlink_inpector_, &MavlinkInspector::get_message_names, mavlink_manager_, &mavlink_manager::get_message_names);
-    mavlink_inpector_->refresh_sources();
-
+    connect(connection_manager_, &connection_manager::port_names_updated, inspector, &MavlinkInspector::refresh_connection_target);
+    connect(mavlink_manager_, &mavlink_manager::sysid_list_changed, inspector, &MavlinkInspector::refresh_sources);
+    connect(mavlink_manager_, &mavlink_manager::compid_list_changed, inspector, &MavlinkInspector::refresh_sources);
+    connect(inspector, &MavlinkInspector::preferred_target, mavlink_manager_, &mavlink_manager::latest_target);
+    connect(inspector, &MavlinkInspector::get_sysids, mavlink_manager_, &mavlink_manager::get_sysids);
+    connect(inspector, &MavlinkInspector::get_compids, mavlink_manager_, &mavlink_manager::get_compids);
+    connect(inspector, &MavlinkInspector::get_message_names, mavlink_manager_, &mavlink_manager::get_message_names);
+    inspector->refresh_sources();
+    return inspector;
 }
 
 
@@ -862,8 +786,13 @@ void KGroundControl::on_btn_settings_reset_now_clicked()
 
     // Close sub-windows that may save settings on close BEFORE clearing
     if (mocap_manager_) {
+        if (mocap_manager_->window() != this) mocap_manager_->window()->close();
         mocap_manager_->close();
+        delete mocap_manager_;
+        mocap_manager_ = nullptr;
     }
+    delete mocapService_;
+    mocapService_ = nullptr;
 
     // Clear persistent store
     { QSettings s; s.clear(); s.sync(); }
@@ -877,6 +806,7 @@ void KGroundControl::on_btn_settings_reset_now_clicked()
     log_manager::instance().apply_settings(settings);
     emit settings_updated(&settings);
 
+    ui->appearance->setCurrentIndex(0);
     // Apply font and buffer defaults
     applySettingsFont();
     PlotSignalRegistry::instance().setBufferDurationSec(settings.plot_buffer_duration_sec);
@@ -886,18 +816,6 @@ void KGroundControl::on_btn_settings_reset_now_clicked()
     QMessageBox::information(this, "Reset Complete", "All settings cleared. Defaults are now active.");
 }
 
-
-void KGroundControl::on_btn_settings_go_back_clicked()
-{
-    ui->stackedWidget_main->setCurrentIndex(0);
-}
-
-
-void KGroundControl::on_btn_settings_clicked()
-{
-    populateSettings();
-    ui->stackedWidget_main->setCurrentWidget(ui->page_settings);
-}
 
 void KGroundControl::populateSettings()
 {
@@ -1175,7 +1093,7 @@ void KGroundControl::edit_connection()
     ui->btn_c2t_udp->setEnabled(false);
     ui->btn_c2t_serial->setEnabled(false);
     ui->btn_c2t_confirm->setText("Save changes");
-    for (auto *button : findChildren<QPushButton *>())
+    for (auto *button : ui->connectionsPage->findChildren<QPushButton *>())
         if (button->property("udpPreset").toBool()) button->setEnabled(type == UDP);
     if (type == UDP) {
         udp_settings settings;
@@ -1222,12 +1140,9 @@ void KGroundControl::updateAllWidgetsFont(QWidget* parent, const QFont& font)
 
 void KGroundControl::setupSettingsGroups()
 {
+    widget_helpers::PanelStyle::bindAppearance(ui->appearance);
     auto *groups = ui->settingsGroups;
-    groups->setMouseTracking(true);
-    groups->setStyleSheet(
-        "QListWidget::item { padding: 11px 8px; background: palette(button); color: palette(button-text); }"
-        "QListWidget::item:hover:!selected { background: palette(midlight); }"
-        "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); }");
+    widget_helpers::PanelStyle::list(groups, widget_helpers::PanelStyle::List::Groups);
     for (int row = 0; row < groups->count(); ++row) {
         auto *item = groups->item(row);
         item->setTextAlignment(Qt::AlignCenter);
@@ -1313,82 +1228,36 @@ void KGroundControl::setupSettingsGroups()
     });
 }
 
-void KGroundControl::mocap_closed(void)
+void KGroundControl::setupWorkspace()
 {
-    mocap_manager_ = nullptr;
-    ui->btn_mocap->setVisible(true);
-}
-
-void KGroundControl::mocap_window_hidden(void)
-{
-    ui->btn_mocap->setVisible(true);
-}
-void KGroundControl::on_btn_mocap_clicked()
-{
-    // Check if mocap_manager already exists
-    if (mocap_manager_) {
-        // If it exists but is hidden, show it
-        if (mocap_manager_->isHidden()) {
-            mocap_manager_->show();
-            mocap_manager_->raise();
-            mocap_manager_->activateWindow();
-            ui->btn_mocap->setVisible(false);  // Hide button when reopening
-        } else {
-            // If it's already visible, bring it to front
-            mocap_manager_->raise();
-            mocap_manager_->activateWindow();
-        }
-        return;
-    }
-
-    emit close_mocap();
-
-    // Create new mocap ui window:
-    mocap_manager_ = new mocap_manager();
-    // Remove WA_DeleteOnClose since we hide instead of close now
-    // mocap_manager_->setAttribute(Qt::WidgetAttribute::WA_DeleteOnClose, true);
-    connect(this, &KGroundControl::about2close, mocap_manager_, &mocap_manager::close);
-    connect(this, &KGroundControl::close_mocap, mocap_manager_, &mocap_manager::close);
-
-    connect(connection_manager_, &connection_manager::port_renamed, mocap_manager_,
-                    [manager = mocap_manager_](quint64, const QString &oldName, const QString &newName) {
-                        manager->rename_port(oldName, newName);
-                    });
-            connect(connection_manager_, &connection_manager::port_names_updated, mocap_manager_, &mocap_manager::update_relay_port_list, Qt::QueuedConnection);
-    connect(mocap_manager_, &mocap_manager::get_port_names, connection_manager_, &connection_manager::get_names, Qt::DirectConnection);
-    connect(mocap_manager_, &mocap_manager::get_port_pointer, connection_manager_, &connection_manager::get_port, Qt::DirectConnection);
-    mocap_manager_->update_relay_port_list(connection_manager_->get_names());
-
-    connect(mavlink_manager_, &mavlink_manager::sysid_list_changed, mocap_manager_, &mocap_manager::update_relay_sysid_list, Qt::QueuedConnection);
-    connect(mocap_manager_, &mocap_manager::preferred_target, mavlink_manager_, &mavlink_manager::latest_target);
-    connect(mocap_manager_, &mocap_manager::get_sysids, mavlink_manager_, &mavlink_manager::get_sysids, Qt::DirectConnection);
-
-    connect(mavlink_manager_, &mavlink_manager::compid_list_changed, mocap_manager_, &mocap_manager::update_relay_compids, Qt::QueuedConnection);
-    connect(mocap_manager_, &mocap_manager::get_compids, mavlink_manager_, &mavlink_manager::get_compids, Qt::DirectConnection);
-
-    connect(mocap_manager_, &mocap_manager::closed, this, &KGroundControl::mocap_closed);
-    connect(mocap_manager_, &mocap_manager::windowHidden, this, &KGroundControl::mocap_window_hidden);
-    ui->btn_mocap->setVisible(false);
-    mocap_manager_->show();
-}
-
-
-void KGroundControl::on_btn_joystick_clicked()
-{
-    Joystick_manager* joystick_manager_ = new Joystick_manager(); //don't set parent so the window can be below the main one
-    joystick_manager_->setAttribute(Qt::WidgetAttribute::WA_DeleteOnClose, true); //this will do cleanup automatically on closure of its window
-    connect(this, &KGroundControl::about2close, joystick_manager_, &Joystick_manager::prepareForShutdown, Qt::DirectConnection);
-    connect(this, &KGroundControl::about2close, joystick_manager_, &Joystick_manager::close, Qt::DirectConnection);
-
-    joystick_manager_->show();
-}
-
-void KGroundControl::on_btn_plotting_manager_clicked()
-{
-    PlottingManager* w = new PlottingManager(); // independent window
-    w->setAttribute(Qt::WA_DeleteOnClose, true);
-    connect(this, &KGroundControl::about2close, w, &PlottingManager::close, Qt::DirectConnection);
-    w->show();
+    using widget_helpers::PanelWorkspace;
+    using Policy = PanelWorkspace::Policy;
+    workspace_ = new PanelWorkspace(ui->managerPages);
+    ui->workspaceLayout->addWidget(workspace_);
+    workspace_->addPage(tr("Connections"), Policy::Unique, ui->connectionsPage);
+    workspace_->addPanel(tr("MAVLink Inspector"), Policy::Multiple, [this] { return createInspector(); });
+    workspace_->addPanel(tr("Parameters"), Policy::Multiple, [this] {
+        return new ParameterWindow(connection_manager_, mavlink_manager_);
+    });
+    workspace_->addPanel(tr("Motion Capture"), Policy::Unique, [this] {
+        if (!mocapService_) mocapService_ = new MocapService(connection_manager_, this);
+        mocap_manager_ = new mocap_manager(mocapService_, connection_manager_, mavlink_manager_);
+        return mocap_manager_;
+    });
+    workspace_->addPanel(tr("Joystick"), Policy::Multiple, [this] {
+        auto *view = new Joystick_manager;
+        connect(this, &KGroundControl::about2close, view, &Joystick_manager::prepareForShutdown);
+        return view;
+    });
+    workspace_->addPanel(tr("Plotting"), Policy::Multiple, [] { return new PlottingManager; });
+    workspace_->addPage(tr("Settings"), Policy::Attached, ui->page_settings);
+    connect(ui->managerPages, &QStackedWidget::currentChanged, this, [this] {
+        if (shuttingDown_) return;
+        if (ui->managerPages->currentWidget() == ui->page_settings) populateSettings();
+        if (ui->managerPages->currentWidget() == ui->connectionsPage) on_list_connections_itemSelectionChanged();
+    });
+    workspace_->start();
+    on_list_connections_itemSelectionChanged();
 }
 
 void KGroundControl::on_btn_check_updates_clicked()
