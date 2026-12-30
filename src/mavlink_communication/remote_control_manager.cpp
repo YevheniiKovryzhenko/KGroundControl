@@ -1764,18 +1764,18 @@ namespace remote_control {
                 js->loadCalibration(dev->hardwareId);
                 auto &channels = devices_[dev->instanceID];
                 channels.id = dev->id;
-                auto *handle = SDL_JoystickFromInstanceID(dev->instanceID);
+                auto *handle = SDL_GetJoystickFromID(dev->instanceID);
                 if (!handle) continue;
                 for (int i = 0; i < dev->axes.size(); ++i) {
-                    dev->axes[i] = SDL_JoystickGetAxis(handle, i) / 32767.0;
+                    dev->axes[i] = SDL_GetJoystickAxis(handle, i) / 32767.0;
                     channels.axes.append(ensureAxisManager(dev->id, i));
                 }
                 for (int i = 0; i < dev->buttons.size(); ++i) {
-                    dev->buttons[i] = SDL_JoystickGetButton(handle, i);
+                    dev->buttons[i] = SDL_GetJoystickButton(handle, i);
                     channels.buttons.append(ensureButtonManager(dev->id, i));
                 }
                 for (int i = 0; i < dev->povs.size(); ++i) {
-                    sharedRawValues().setPovValue(dev->id, i, SDL_Joysticks::hatAngle(SDL_JoystickGetHat(handle, i)));
+                    sharedRawValues().setPovValue(dev->id, i, SDL_Joysticks::hatAngle(SDL_GetJoystickHat(handle, i)));
                     channels.hats.append(ensurePovManager(dev->id, i));
                 }
             }
@@ -1786,57 +1786,58 @@ namespace remote_control {
         emitRoleAssignmentsChanged();
     }
 
-    static int SDLCALL wakeJoystick(void *context, SDL_Event *event)
+    static bool SDLCALL wakeJoystick(void *context, SDL_Event *event)
     {
-        if (event->type >= SDL_JOYAXISMOTION && event->type <= SDL_JOYDEVICEREMOVED) {
+        if (event->type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event->type <= SDL_EVENT_JOYSTICK_REMOVED) {
             auto *wake = static_cast<QSemaphore *>(context);
             if (!wake->available()) wake->release();
         }
-        return 1;
+        return true;
     }
 
     void manager::run()
     {
         QSemaphore wake;
-        SDL_AddEventWatch(wakeJoystick, &wake);
+        if (!SDL_AddEventWatch(wakeJoystick, &wake))
+            qWarning() << "Cannot watch joystick events:" << SDL_GetError();
         SDL_Event batch[64];
         while (!isInterruptionRequested()) {
-            SDL_JoystickUpdate();
-            const int count = SDL_PeepEvents(batch, 64, SDL_GETEVENT, SDL_JOYAXISMOTION, SDL_JOYDEVICEREMOVED);
+            SDL_UpdateJoysticks();
+            const int count = SDL_PeepEvents(batch, 64, SDL_GETEVENT, SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_JOYSTICK_REMOVED);
             for (int i = 0; i < count; ++i) {
                 const SDL_Event event = batch[i];
-                if (event.type != SDL_JOYAXISMOTION)
+                if (event.type != SDL_EVENT_JOYSTICK_AXIS_MOTION)
                     QMetaObject::invokeMethod(sdl_, [sdl = sdl_, event] { sdl->publish(event); }, Qt::QueuedConnection);
 
                 QMutexLocker lock(&devicesMutex_);
                 const auto it = devices_.constFind(event.jdevice.which);
                 if (it == devices_.cend()) continue;
                 switch (event.type) {
-                case SDL_JOYAXISMOTION:
+                case SDL_EVENT_JOYSTICK_AXIS_MOTION:
                     if (auto *m = it->axes.value(event.jaxis.axis))
                         m->update_value(it->id, event.jaxis.axis, event.jaxis.value / 32767.0);
                     break;
-                case SDL_JOYBUTTONDOWN:
-                case SDL_JOYBUTTONUP:
+                case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+                case SDL_EVENT_JOYSTICK_BUTTON_UP:
                     if (auto *m = it->buttons.value(event.jbutton.button))
-                        m->update_value(it->id, event.jbutton.button, event.type == SDL_JOYBUTTONDOWN);
+                        m->update_value(it->id, event.jbutton.button, event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN);
                     break;
-                case SDL_JOYHATMOTION:
+                case SDL_EVENT_JOYSTICK_HAT_MOTION:
                     if (auto *m = it->hats.value(event.jhat.hat)) {
                         const int angle = SDL_Joysticks::hatAngle(event.jhat.value);
                         m->update_value(it->id, event.jhat.hat, angle);
                         emit rawPovValueUpdated(it->id, event.jhat.hat, angle);
                     }
                     break;
-                case SDL_JOYDEVICEREMOVED:
+                case SDL_EVENT_JOYSTICK_REMOVED:
                     sharedRoleValues().reset();
                     break;
                 }
             }
             // Drivers without asynchronous notifications need an explicit update.
-            if (count < 64) wake.tryAcquire(1, SDL_NumJoysticks() ? 1 : 25);
+            if (count < 64) wake.tryAcquire(1, SDL_HasJoystick() ? 1 : 25);
         }
-        SDL_DelEventWatch(wakeJoystick, &wake);
+        SDL_RemoveEventWatch(wakeJoystick, &wake);
     }
 
     manager::~manager()

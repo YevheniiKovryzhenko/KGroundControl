@@ -44,7 +44,7 @@
 struct ButtonInput
 {
     enum Kind { None, Keyboard, Mouse, Joystick, Hat } kind = None;
-    int device = 0; // SDL instance ID, never a device-list index.
+    quint32 device = 0; // SDL instance ID, never a device-list index.
     int button = 0;
     int direction = 0;
     QString label;
@@ -67,7 +67,7 @@ public:
     bool globalKeyboardAvailable() const;
 signals:
     void pressed(const ButtonInput &input);
-    void deviceRemoved(int instanceId);
+    void deviceRemoved(quint32 instanceId);
 protected:
     bool eventFilter(QObject *object, QEvent *event) override;
 private:
@@ -77,7 +77,7 @@ private:
     QPointer<QObject> captureOwner_;
     QTimer timer_;
     QSet<int> keysDown_;
-    QSet<int> devices_;
+    QSet<quint32> devices_;
     unsigned mouseDown_ = 0;
     bool videoReady_ = false;
     QLibrary x11_;

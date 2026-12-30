@@ -71,6 +71,7 @@ if $install_deps; then
         bison flex gperf pkg-config clang libclang-dev llvm-dev ca-certificates
         libfontconfig1-dev libfreetype-dev libgtk-3-dev libatspi2.0-dev
         libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxi-dev libxrender-dev
+        libxrandr-dev libxcursor-dev libxss-dev libxtst-dev
         libxcb1-dev libxcb-cursor-dev libxcb-glx0-dev libxcb-keysyms1-dev
         libxcb-image0-dev libxcb-shm0-dev libxcb-icccm4-dev libxcb-sync-dev
         libxcb-xfixes0-dev libxcb-shape0-dev libxcb-randr0-dev libxcb-render0-dev
@@ -85,7 +86,7 @@ if $install_deps; then
         libasound2-dev libpulse-dev libsndfile1-dev libpipewire-0.3-dev
         libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libavcodec-dev
         libavformat-dev libavutil-dev libswresample-dev libswscale-dev
-        libbluetooth-dev libpcsclite-dev libusb-1.0-0-dev libsdl2-dev
+        libbluetooth-dev libpcsclite-dev libusb-1.0-0-dev
         libspeechd-dev flite1-dev libhunspell-dev libprotobuf-dev
         protobuf-compiler libgrpc++-dev protobuf-compiler-grpc
     )

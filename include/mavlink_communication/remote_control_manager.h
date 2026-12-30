@@ -589,7 +589,7 @@ namespace remote_control {
         };
         void refreshDevices();
         QMutex devicesMutex_;
-        QHash<int, DeviceChannels> devices_;
+        QHash<quint32, DeviceChannels> devices_;
         ::SDL_Joysticks *sdl_ = nullptr;
 
         // ---- Connection management state ----

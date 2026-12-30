@@ -33,5 +33,3 @@ endif()
 
 # Build Optitrack library
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/optitrack/") #OPTITRACK
-
-# Note: SDL2 is now fetched from FetchContent in the main CMakeLists.txt

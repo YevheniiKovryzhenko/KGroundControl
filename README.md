@@ -93,6 +93,8 @@ Release assets determine which prebuilt platforms are available. When a deployme
 | Ubuntu 24.04 | GCC/G++ with C++20 support, CMake 3.22+, Ninja, Git, and GDB for debugging. The Qt setup script installs the build dependencies; install VS Code and GDB separately if needed. |
 | Windows | Visual Studio 2022 with **Desktop development with C++** and a Windows SDK, CMake 3.22+, Git, and VS Code. The supplied presets target MSVC x64. |
 
+CMake fetches the pinned SDL3 release and links it statically. No separate SDL development package is required.
+
 Clone the repository and open its root folder in VS Code:
 
 ```bash

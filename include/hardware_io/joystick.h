@@ -40,7 +40,7 @@
 #include <QStringList>
 #include <QSettings>
 
-#include "SDL.h"
+#include <SDL3/SDL.h>
 
 /* Per-axis calibration and mapping entry */
 struct CalibrationEntry
@@ -69,8 +69,8 @@ struct ButtonCalibrationEntry
 /* Represents a physical joystick and its runtime state. */
 struct QJoystickDevice
 {
-    int id;
-    int instanceID;
+    int id = -1; // KGC list position assigned by addInputDevice().
+    SDL_JoystickID instanceID;
     QString name;
     QString hardwareId;
     QList<int> povs;
@@ -120,7 +120,7 @@ struct QJoystickButtonEvent
  *
  * Thin wrapper around SDL joystick APIs that converts raw SDL events
  * into the project's QJoystick* event structs and emits Qt signals.
- * This implementation intentionally uses raw SDL_JOY* events so the
+ * This implementation intentionally uses raw SDL_EVENT_JOYSTICK_* events so the
  * application sees every physical axis/button/hat reported by the OS.
  */
 class SDL_Joysticks : public QObject
@@ -141,7 +141,7 @@ public:
      * wrapper objects. Idempotent — safe to call multiple times. */
     void freeDevices();
 
-    QMap<int, QJoystickDevice *> joysticks();
+    QMap<SDL_JoystickID, QJoystickDevice *> joysticks();
 
 public slots:
     void rumble(const QJoystickRumble &request);
@@ -149,16 +149,13 @@ public slots:
     void publish(SDL_Event event);
     static int hatAngle(Uint8 value);
 
-private slots:
-    void configureJoystick(const SDL_Event *event);
-
 private:
-    QJoystickDevice *getJoystick(int id);
+    bool registerJoystick(SDL_JoystickID id);
     QJoystickPOVEvent getPOVEvent(const SDL_Event *sdl_event);
     QJoystickAxisEvent getAxisEvent(const SDL_Event *sdl_event);
     QJoystickButtonEvent getButtonEvent(const SDL_Event *sdl_event);
 
-    QMap<int, QJoystickDevice *> m_joysticks;
+    QMap<SDL_JoystickID, QJoystickDevice *> m_joysticks;
 };
 
 /*

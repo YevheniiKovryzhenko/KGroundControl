@@ -39,6 +39,7 @@
 #include <cmath>
 #include <QDebug>
 #include <QFile>
+#include <SDL3/SDL_main.h>
 #include <QTimer>
 #include <QErrorMessage>
 #include <QSettings>
@@ -52,25 +53,35 @@
 SDL_Joysticks::SDL_Joysticks(QObject *parent)
     : QObject(parent)
 {
+    SDL_SetMainReady(); // Qt owns main() on all platforms.
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
-    // Initialize SDL joystick subsystem; keep audio/haptic subsystems available.
-    if (SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC | SDL_INIT_AUDIO) != 0)
-    {
-        qWarning() << "Cannot initialize SDL:" << SDL_GetError();
+    if (!SDL_Init(SDL_INIT_JOYSTICK)) {
+        qWarning() << "Cannot initialize SDL joysticks:" << SDL_GetError();
+        return;
     }
 
-    // Register any already-connected joysticks so the GUI can query them.
-    int num = SDL_NumJoysticks();
-    for (int i = 0; i < num; ++i)
-        getJoystick(i);
+    // Optional backends can fail independently on systems without audio or haptics.
+    if (!SDL_InitSubSystem(SDL_INIT_HAPTIC))
+        qWarning() << "Cannot initialize SDL haptics:" << SDL_GetError();
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
+        qWarning() << "Cannot initialize SDL audio:" << SDL_GetError();
+
+    int count = 0;
+    if (auto *ids = SDL_GetJoysticks(&count)) {
+        for (int i = 0; i < count; ++i)
+            registerJoystick(ids[i]);
+        SDL_free(ids);
+    } else {
+        qWarning() << "Cannot enumerate SDL joysticks:" << SDL_GetError();
+    }
 
     // Video events must still be pumped by the window thread.
     auto *pump = new QTimer(this);
     connect(pump, &QTimer::timeout, this, [] {
         if (SDL_WasInit(SDL_INIT_VIDEO)) SDL_PumpEvents();
-        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_JOYAXISMOTION - 1);
-        SDL_FlushEvents(SDL_JOYDEVICEREMOVED + 1, SDL_LASTEVENT);
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_JOYSTICK_AXIS_MOTION - 1);
+        SDL_FlushEvents(SDL_EVENT_JOYSTICK_REMOVED + 1, SDL_EVENT_LAST);
     });
     pump->start(16);
 }
@@ -85,16 +96,16 @@ void SDL_Joysticks::freeDevices()
 {
     // Close any open SDL joystick handles first.
     for (auto it = m_joysticks.constBegin(); it != m_joysticks.constEnd(); ++it) {
-        SDL_Joystick *js = SDL_JoystickFromInstanceID(it.key());
+        SDL_Joystick *js = SDL_GetJoystickFromID(it.key());
         if (js)
-            SDL_JoystickClose(js);
+            SDL_CloseJoystick(js);
     }
     // Free C++ wrapper objects and clear the map (idempotent).
     qDeleteAll(m_joysticks);
     m_joysticks.clear();
 }
 
-QMap<int, QJoystickDevice *> SDL_Joysticks::joysticks()
+QMap<SDL_JoystickID, QJoystickDevice *> SDL_Joysticks::joysticks()
 {
     return m_joysticks;
 }
@@ -108,35 +119,28 @@ void SDL_Joysticks::publish(SDL_Event sdl_event)
 {
     switch (sdl_event.type)
     {
-    case SDL_JOYDEVICEADDED:
-        // New physical device connected; initialize it.
-        if (!m_joysticks.contains(SDL_JoystickGetDeviceInstanceID(sdl_event.jdevice.which)))
-            configureJoystick(&sdl_event);
+    case SDL_EVENT_JOYSTICK_ADDED:
+        if (registerJoystick(sdl_event.jdevice.which))
+            emit countChanged();
         break;
-    case SDL_JOYDEVICEREMOVED: {
-        // Device removed: close SDL handle and remove from our registry.
-        SDL_Joystick *js = SDL_JoystickFromInstanceID(sdl_event.jdevice.which);
-        if (js)
-            SDL_JoystickClose(js);
-
-        if (m_joysticks.contains(sdl_event.jdevice.which))
-        {
-            delete m_joysticks[sdl_event.jdevice.which];
-            m_joysticks.remove(sdl_event.jdevice.which);
+    case SDL_EVENT_JOYSTICK_REMOVED:
+        if (auto *device = m_joysticks.take(sdl_event.jdevice.which)) {
+            if (auto *handle = SDL_GetJoystickFromID(device->instanceID))
+                SDL_CloseJoystick(handle);
+            delete device;
             emit countChanged();
         }
-    }
         break;
-    case SDL_JOYAXISMOTION:
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION:
         // Forward axis movement
         if (m_joysticks.contains(sdl_event.jaxis.which)) emit axisEvent(getAxisEvent(&sdl_event));
         break;
-    case SDL_JOYBUTTONUP:
-    case SDL_JOYBUTTONDOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
         // Forward button events
         if (m_joysticks.contains(sdl_event.jbutton.which)) emit buttonEvent(getButtonEvent(&sdl_event));
         break;
-    case SDL_JOYHATMOTION:
+    case SDL_EVENT_JOYSTICK_HAT_MOTION:
         // Forward POV (hat) changes
         if (m_joysticks.contains(sdl_event.jhat.which)) emit POVEvent(getPOVEvent(&sdl_event));
         break;
@@ -145,91 +149,37 @@ void SDL_Joysticks::publish(SDL_Event sdl_event)
     }
 }
 
-void SDL_Joysticks::configureJoystick(const SDL_Event *event)
+bool SDL_Joysticks::registerJoystick(SDL_JoystickID id)
 {
-    // Initialize the raw SDL_Joystick referenced by the add event and register it
-    getJoystick(event->jdevice.which);
-    emit countChanged();
-}
-/**
- * Returns the josytick device registered with the given \a id.
- * If no joystick with the given \a id is found, then the function will warn
- * the user through the console.
- */
-QJoystickDevice *SDL_Joysticks::getJoystick(int id)
-{
-    SDL_Joystick *sdl_joystick = SDL_JoystickOpen(id);
-    if (!sdl_joystick)
-    {
-        qWarning() << Q_FUNC_INFO << "Cannot find joystick with id:" << id;
-        return Q_NULLPTR;
+    // Startup enumeration and queued add events can describe the same device.
+    if (m_joysticks.contains(id))
+        return false;
+
+    auto *handle = SDL_OpenJoystick(id);
+    if (!handle) {
+        qWarning() << "Cannot open joystick" << id << SDL_GetError();
+        return false;
     }
 
-    // Deduplicate: SDL_Init queues SDL_JOYDEVICEADDED for every already-connected
-    // device, which causes configureJoystick() → getJoystick() to be called again
-    // for devices the constructor already registered manually. Without this check
-    // the old QJoystickDevice is silently overwritten in m_joysticks and leaked.
-    SDL_JoystickID instanceID = SDL_JoystickInstanceID(sdl_joystick);
-    if (m_joysticks.contains(instanceID))
-    {
-        // Release the redundant handle SDL reference-counted for this second open.
-        SDL_JoystickClose(sdl_joystick);
-        return m_joysticks[instanceID];
-    }
+    auto *device = new QJoystickDevice;
+    device->instanceID = id;
+    device->blacklisted = false;
+    device->name = QString::fromUtf8(SDL_GetJoystickName(handle));
 
-    QJoystickDevice *joystick = new QJoystickDevice;
-    joystick->id = id;
-    joystick->instanceID = instanceID;
-    joystick->blacklisted = false;
-    joystick->name = SDL_JoystickName(sdl_joystick);
+    // Preserve the calibration key format across reconnects and upgrades.
+    char guid[33];
+    SDL_GUIDToString(SDL_GetJoystickGUID(handle), guid, sizeof(guid));
+    device->hardwareId = QString("%1|%2|%3:%4").arg(device->name).arg(QString::fromLatin1(guid))
+        .arg(SDL_GetJoystickVendor(handle), 0, 16).arg(SDL_GetJoystickProduct(handle), 0, 16);
+    if (const char *serial = SDL_GetJoystickSerial(handle); serial && *serial)
+        device->hardwareId += QString("|serial:%1").arg(QString::fromUtf8(serial));
 
-        /* Build a stable hardware identifier using SDL GUID and optional vendor/product */
-        char guid_str[64] = {0};
-        SDL_JoystickGUID guid = SDL_JoystickGetGUID(sdl_joystick);
-        SDL_JoystickGetGUIDString(guid, guid_str, sizeof(guid_str));
-        QString hwid = QString("%1|%2").arg(joystick->name).arg(QString::fromUtf8(guid_str));
-
-    #if SDL_VERSION_ATLEAST(2,0,10)
-        /* Include vendor/product when available to improve device uniqueness */
-        uint16_t vendor = SDL_JoystickGetVendor(sdl_joystick);
-        uint16_t product = SDL_JoystickGetProduct(sdl_joystick);
-        hwid += QString("|%1:%2").arg(vendor, 0, 16).arg(product, 0, 16);
-    #endif
-
-    #if SDL_VERSION_ATLEAST(2,0,14)
-        /* newer SDL can provide a hardware serial string; use it to distinguish
-           units of the same make/model which otherwise share the same GUID */
-        const char *serial = SDL_JoystickGetSerial(sdl_joystick);
-        if (serial && serial[0])
-            hwid += QString("|serial:%1").arg(QString::fromUtf8(serial));
-    #endif
-
-        joystick->hardwareId = hwid;
-
-        /* Get joystick properties */
-        int povs = SDL_JoystickNumHats(sdl_joystick);
-        int axes = SDL_JoystickNumAxes(sdl_joystick);
-        int buttons = SDL_JoystickNumButtons(sdl_joystick);
-
-        /* Initialize POVs */
-        for (int i = 0; i < povs; ++i)
-        {
-            joystick->povs.append(0);
-            joystick->povRole.append(-1);
-        }
-
-        /* Initialize axes */
-        for (int i = 0; i < axes; ++i)
-            joystick->axes.append(0);
-
-        /* Initialize buttons */
-        for (int i = 0; i < buttons; ++i)
-            joystick->buttons.append(false);
-
-        // Register by instance ID so events match the device
-        m_joysticks[joystick->instanceID] = joystick;
-
-    return joystick;
+    device->povs.fill(0, SDL_GetNumJoystickHats(handle));
+    device->povRole.fill(-1, device->povs.size());
+    device->axes.fill(0, SDL_GetNumJoystickAxes(handle));
+    device->buttons.fill(false, SDL_GetNumJoystickButtons(handle));
+    m_joysticks.insert(id, device);
+    return true;
 }
 
 static QString hardwareKey(const QString &hardwareId)
@@ -615,7 +565,7 @@ QJoystickAxisEvent SDL_Joysticks::getAxisEvent(const SDL_Event *sdl_event)
 {
     QJoystickAxisEvent event{};
 
-    if (sdl_event->type != SDL_JOYAXISMOTION)
+    if (sdl_event->type != SDL_EVENT_JOYSTICK_AXIS_MOTION)
         return event;
 
     if (!m_joysticks.contains(sdl_event->jaxis.which))
@@ -632,14 +582,14 @@ QJoystickButtonEvent SDL_Joysticks::getButtonEvent(const SDL_Event *sdl_event)
 {
     QJoystickButtonEvent event{};
 
-    if ((sdl_event->type != SDL_JOYBUTTONDOWN) && (sdl_event->type != SDL_JOYBUTTONUP))
+    if ((sdl_event->type != SDL_EVENT_JOYSTICK_BUTTON_DOWN) && (sdl_event->type != SDL_EVENT_JOYSTICK_BUTTON_UP))
         return event;
 
     if (!m_joysticks.contains(sdl_event->jbutton.which))
         return event;
 
     event.button = sdl_event->jbutton.button;
-    event.pressed = sdl_event->jbutton.state == SDL_PRESSED;
+    event.pressed = sdl_event->jbutton.down;
     event.joystick = m_joysticks[sdl_event->jbutton.which];
     if (event.button < event.joystick->buttons.count())
         event.joystick->buttons[event.button] = event.pressed;

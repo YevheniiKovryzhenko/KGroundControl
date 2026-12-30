@@ -54,7 +54,7 @@ ButtonInputs *ButtonInputs::instance()
 ButtonInputs::ButtonInputs(QObject *parent) : QObject(parent)
 {
     qRegisterMetaType<ButtonInput>();
-    videoReady_ = SDL_InitSubSystem(SDL_INIT_VIDEO) == 0;
+    videoReady_ = SDL_InitSubSystem(SDL_INIT_VIDEO);
 #ifdef Q_OS_LINUX
     // X11 exposes global key state. Wayland deliberately restricts this API.
     if (QApplication::platformName() == "xcb") {
@@ -170,18 +170,18 @@ void ButtonInputs::poll()
     if (videoReady_) {
         const unsigned mouse = SDL_GetGlobalMouseState(nullptr, nullptr);
         for (int button = 1; button <= 5; ++button)
-            if ((mouse & SDL_BUTTON(button)) && !(mouseDown_ & SDL_BUTTON(button)))
+            if ((mouse & SDL_BUTTON_MASK(button)) && !(mouseDown_ & SDL_BUTTON_MASK(button)))
                 emit pressed({ButtonInput::Mouse, 0, button, 0, QString("Mouse button %1").arg(button)});
         mouseDown_ = mouse;
     }
 
-    QSet<int> devices;
+    QSet<quint32> devices;
     // Use SDL instance identities so unplug/reorder cannot target another controller.
     for (auto *device : QJoysticks::getInstance()->inputDevices()) {
-        SDL_Joystick *joystick = SDL_JoystickFromInstanceID(device->instanceID);
-        if (!joystick || !SDL_JoystickGetAttached(joystick)) continue;
+        SDL_Joystick *joystick = SDL_GetJoystickFromID(device->instanceID);
+        if (!joystick || !SDL_JoystickConnected(joystick)) continue;
         devices.insert(device->instanceID);
     }
-    for (int id : devices_) if (!devices.contains(id)) emit deviceRemoved(id);
+    for (auto id : devices_) if (!devices.contains(id)) emit deviceRemoved(id);
     devices_ = devices;
 }

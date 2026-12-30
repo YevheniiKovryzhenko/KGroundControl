@@ -125,19 +125,20 @@ include(BuildOptimizations)
 
 include(FetchContent)
 
-# Fetch SDL2 for hardware I/O and graphics
-# Configure SDL2 for static compilation BEFORE declaring
-set(SDL_SHARED OFF CACHE BOOL "Build SDL2 as shared library" FORCE)
-set(SDL_STATIC ON CACHE BOOL "Build SDL2 as static library" FORCE)
-set(SDL_TEST OFF CACHE BOOL "Build SDL2 tests" FORCE)
-# Keep SDL audio available alongside controller/haptic support.
+# Qt owns the application loop. Build SDL3 for hardware input and audio.
+set(SDL_SHARED OFF CACHE BOOL "Build shared SDL" FORCE)
+set(SDL_STATIC ON CACHE BOOL "Build static SDL" FORCE)
+set(SDL_TEST OFF CACHE BOOL "Build SDL tests" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "Build SDL test library" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "Build SDL tests" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "Build SDL examples" FORCE)
 set(SDL_AUDIO ON CACHE BOOL "Enable SDL audio support" FORCE)
 FetchContent_Declare(
-    SDL2
+    SDL3
     GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-    GIT_TAG        release-2.32.10
+    GIT_TAG        release-3.4.22
 )
-FetchContent_MakeAvailable(SDL2)
+FetchContent_MakeAvailable(SDL3)
 
 
 # Fetch PX4 ulog_cpp for official ULog writing (optional; guarded)
@@ -354,12 +355,9 @@ target_include_directories(KGroundControl PRIVATE ${vehicle_events_SOURCE_DIR}/l
 set_property(SOURCE src/mavlink_communication/vehicle_reports.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${vehicle_xz_SOURCE_DIR}/src/liblzma/api)
 set_property(SOURCE src/mavlink_communication/vehicle_reports.cpp APPEND PROPERTY COMPILE_DEFINITIONS LZMA_API_STATIC)
 target_link_libraries(KGroundControl PRIVATE optitrack)
-# Do not link SDL2main when using Qt (Qt provides its own WinMain entrypoint).
-# Define SDL_MAIN_HANDLED so SDL does not redefine main.
+# Keep Qt's entry point on all platforms.
 target_compile_definitions(KGroundControl PRIVATE SDL_MAIN_HANDLED)
-target_link_libraries(KGroundControl PRIVATE SDL2-static)
-# Add SDL2 include directory (from FetchContent)
-target_include_directories(KGroundControl PRIVATE ${sdl2_SOURCE_DIR}/include)
+target_link_libraries(KGroundControl PRIVATE SDL3::SDL3-static)
 
 # Link the official PX4 ULog writer.
 target_link_libraries(KGroundControl PRIVATE ulog_cpp)

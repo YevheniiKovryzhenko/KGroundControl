@@ -867,7 +867,7 @@ MavlinkInspector::MavlinkInspector(QWidget *parent)
         if (arm_input_.valid() && input == arm_input_) on_btn_arm_clicked();
         else if (disarm_input_.valid() && input == disarm_input_) on_btn_disarm_clicked();
     });
-    connect(inputs, &ButtonInputs::deviceRemoved, this, [this](int id) {
+    connect(inputs, &ButtonInputs::deviceRemoved, this, [this](quint32 id) {
         if ((arm_input_.kind == ButtonInput::Joystick || arm_input_.kind == ButtonInput::Hat) && arm_input_.device == id)
             bind_input(true, false);
         if ((disarm_input_.kind == ButtonInput::Joystick || disarm_input_.kind == ButtonInput::Hat) && disarm_input_.device == id)

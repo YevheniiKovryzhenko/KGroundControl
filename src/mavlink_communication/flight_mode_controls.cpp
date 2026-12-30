@@ -78,7 +78,7 @@ FlightModeControls::FlightModeControls(QWidget *parent) : QWidget(parent)
                 break;
             }
     });
-    connect(inputs, &ButtonInputs::deviceRemoved, this, [this](int id) {
+    connect(inputs, &ButtonInputs::deviceRemoved, this, [this](quint32 id) {
         for (auto &action : actions_)
             if ((action.input.kind == ButtonInput::Joystick || action.input.kind == ButtonInput::Hat) &&
                 action.input.device == id) {

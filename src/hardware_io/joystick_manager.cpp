@@ -445,7 +445,7 @@ void Joystick_manager::update_joystick_list()
     // commit the old controls to a device that inherited its position.
     const QSignalBlocker blocker(ui->devices);
     const auto previous = ui->devices->currentItem()
-        ? ui->devices->currentItem()->data(Qt::UserRole).toInt() : -1;
+        ? ui->devices->currentItem()->data(Qt::UserRole).toUInt() : 0u;
     ui->devices->clear();
     current_joystick_id = -1;
     int selected = 0;
