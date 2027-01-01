@@ -8,7 +8,6 @@ if(NOT CMAKE_PREFIX_PATH AND
     file(TO_CMAKE_PATH "$ENV{CMAKE_PREFIX_PATH}" _qt_env_prefixes)
     list(APPEND _qt_candidates ${_qt_env_prefixes})
     if(WIN32)
-        # These presets use MSVC. Never automatically select an incompatible MinGW SDK.
         set(_qt_roots "C:/Qt" "D:/Qt" "$ENV{USERPROFILE}/Qt")
     else()
         set(_qt_roots "$ENV{HOME}/Qt")
@@ -60,6 +59,9 @@ if(NOT CMAKE_PREFIX_PATH AND
         list(APPEND _qt_candidates "/opt/homebrew" "/usr/local")
     endif()
     foreach(_candidate IN LISTS _qt_candidates)
+        if(MSVC AND EXISTS "${_candidate}/../tools/mingw64/bin/g++.exe")
+            continue()
+        endif()
         if(EXISTS "${_candidate}/lib/cmake/Qt6/Qt6Config.cmake" OR
            EXISTS "${_candidate}/lib/cmake/Qt5/Qt5Config.cmake")
             list(PREPEND CMAKE_PREFIX_PATH "${_candidate}")
@@ -69,6 +71,11 @@ if(NOT CMAKE_PREFIX_PATH AND
     endforeach()
 endif()
 
+# KGC uses Widgets. Scanning every QML plugin also pulls in optional gRPC tools
+# that are absent from the Windows-host static SDK.
+if(MINGW AND NOT CMAKE_CROSSCOMPILING AND NOT DEFINED QT_SKIP_AUTO_QML_PLUGIN_INCLUSION)
+    set(QT_SKIP_AUTO_QML_PLUGIN_INCLUSION ON)
+endif()
 if(Qt6_DIR OR (MINGW AND CMAKE_CROSSCOMPILING))
     set(QT_VERSION_MAJOR 6)
 elseif(Qt5_DIR)

@@ -32,6 +32,22 @@
       }
     },
     {
+      "name": "windows-mingw-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "KGC_WINDOWS_MINGW": true,
+        "FORCE_QT_STATIC": true,
+        "BUILD_SHARED_LIBS": false,
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true
+      }
+    },
+    {
       "name": "windows-cross-base",
       "hidden": true,
       "generator": "Ninja",
@@ -119,6 +135,36 @@
         "CMAKE_BUILD_TYPE": "Release"
       },
       "description": "Speed-focused optimization, link-time optimization, and deployment package."
+    },
+    {
+      "name": "Debug (Windows-MinGW)",
+      "inherits": "windows-mingw-base",
+      "binaryDir": "${sourceDir}/build/windows-mingw/Debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      },
+      "displayName": "Windows MinGW-w64 x64 Debug",
+      "description": "Native Windows debug build with bundled GCC and Ninja, without deployment packaging."
+    },
+    {
+      "name": "Release (Windows-MinGW)",
+      "inherits": "windows-mingw-base",
+      "binaryDir": "${sourceDir}/build/windows-mingw/Release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      },
+      "displayName": "Windows MinGW-w64 x64 Release (Speed Optimized)",
+      "description": "Build and package on Windows with bundled GCC and Ninja, optimizing for speed."
+    },
+    {
+      "name": "MinSizeRel (Windows-MinGW)",
+      "inherits": "windows-mingw-base",
+      "binaryDir": "${sourceDir}/build/windows-mingw/MinSizeRel",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel"
+      },
+      "displayName": "Windows MinGW-w64 x64 Release (Minimum Size)",
+      "description": "Build and package on Windows with bundled GCC and Ninja, optimizing for size."
     },
     {
       "name": "Release (Windows-Cross)",
@@ -209,6 +255,39 @@
       },
       "displayName": "Release (Speed Optimized)",
       "description": "Speed-focused optimization, link-time optimization, and deployment package."
+    },
+    {
+      "name": "Debug (Windows-MinGW)",
+      "configurePreset": "Debug (Windows-MinGW)",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "displayName": "Windows MinGW-w64 x64 Debug",
+      "description": "Native Windows debug build with bundled GCC and Ninja, without deployment packaging."
+    },
+    {
+      "name": "Release (Windows-MinGW)",
+      "configurePreset": "Release (Windows-MinGW)",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "displayName": "Windows MinGW-w64 x64 Release (Speed Optimized)",
+      "description": "Build and package on Windows with bundled GCC and Ninja, optimizing for speed."
+    },
+    {
+      "name": "MinSizeRel (Windows-MinGW)",
+      "configurePreset": "MinSizeRel (Windows-MinGW)",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "displayName": "Windows MinGW-w64 x64 Release (Minimum Size)",
+      "description": "Build and package on Windows with bundled GCC and Ninja, optimizing for size."
     },
     {
       "name": "Release (Windows-Cross)",

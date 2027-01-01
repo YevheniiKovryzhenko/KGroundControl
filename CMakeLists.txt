@@ -5,6 +5,11 @@ if(POLICY CMP0091)
     cmake_policy(SET CMP0091 NEW)
 endif()
 
+# The Windows bundle provides Git for version discovery as well as the compiler.
+if(KGC_WINDOWS_MINGW)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsMinGW.cmake")
+endif()
+
 # Release tags provide the version without editing source on
 # main and every release branch for each patch tag.
 set(KGC_VERSION "" CACHE STRING "Release version override (otherwise use exact Git tag)")
@@ -70,18 +75,6 @@ option(FORCE_QT_STATIC "Force static Qt build even if dynamic is available" OFF)
 
 # Add cmake modules path
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-
-set(CMAKE_AUTOUIC ON)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
-
-# Set AUTOUIC output directory to build directory to keep source directory clean
-set(CMAKE_AUTOUIC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/ui_autogen)
-set(CMAKE_AUTOMOC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/moc_autogen)
-set(CMAKE_AUTORCC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/rcc_autogen)
-
-# Set search path for UI files (moved to ui/ directory)
-set(CMAKE_AUTOUIC_SEARCH_PATHS ui)
 
 # Suppress CMake developer warnings
 set(CMAKE_SUPPRESS_DEVELOPER_WARNINGS ON CACHE INTERNAL "Suppress CMake developer warnings")
@@ -149,6 +142,19 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(ulog_cpp)
 include(VehicleReportsDependencies)
+
+# Avoid generating Qt C++ sources for third-party C targets such as XZ.
+set(CMAKE_AUTOUIC ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+
+# Set AUTOUIC output directory to build directory to keep source directory clean
+set(CMAKE_AUTOUIC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/ui_autogen)
+set(CMAKE_AUTOMOC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/moc_autogen)
+set(CMAKE_AUTORCC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/rcc_autogen)
+
+# Set search path for UI files (moved to ui/ directory)
+set(CMAKE_AUTOUIC_SEARCH_PATHS ui)
 
 # Configure for static Qt builds
 if(FORCE_QT_STATIC OR QT_STATIC_BUILD)
